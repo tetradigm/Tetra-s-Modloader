@@ -40,8 +40,8 @@ Useful Hotkeys:
 How to Ask Antigravity to Make a Mod Using This Loader:
 -------------------------------------------------------
 In any new game project, just tell Antigravity:
-  "Use my universal mod loader in <mod loader location> (read AI_MOD_GUIDE.md)
-   and create a .txt mod for <Game Name> that does <what you want>."
+  "Use my universal mod loader in (mod loader location) (read AI_MOD_GUIDE.md)
+   and create a .txt mod for (Game Name) that does (what you want)."
 
 
   YOU DO NOT NEED MY PERMISSION TO USE THIS FOR ANYTHING. YOU HAVE MY CONSENT TO USE THIS MOD LOADER AS YOU SEE FIT, YOU DO NOT NEED TO CREDIT ME NOR ANYONE ELSE. 
