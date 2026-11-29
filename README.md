@@ -15,7 +15,7 @@ Safety & Verification:
 - If Windows Defender quarantines dinput8.dll, you can restore it and add an exclusion for your Xanadu Next installation folder in Windows Security -> Virus & threat protection -> Manage settings -> Exclusions.
 
 
-  this issue is SPECIFICALLY only with the 32 bit version of the loader. i have submitted the file to bitdefender and microsoft for clearance, hopefully i can take this warning shit down soon.
+  this issue is SPECIFICALLY only with the 32 bit version of the loader. i have submitted the file to bitdefender and microsoft for clearance, hopefully i can take this warning shit down soon. also, i just copy/pasted this from the xanadu next mod because its the same exact file, im just bundling my mods that use the mod loader with said mod loader and thats the only 32 bit one ive got using it so far.
 
 
 TxtModLoader — Universal .txt Mod Loader
