@@ -1,3 +1,23 @@
+Antivirus & Windows Defender Notice (False Positives):
+------------------------------------------------------
+If Windows Defender or your antivirus software flags dinput8.dll (often as a generic or machine-learning detection like "Wacatac", "Sabsik", or "Tiggre"), this is a known false positive common to PC game mod loaders.
+
+Why this happens:
+- DLL Proxying: To load mods without modifying XANADU.exe on disk, TxtModLoader uses a custom dinput8.dll proxy in the game folder. Antivirus heuristics frequently flag custom DLLs named after Windows system libraries.
+- Runtime Memory Patching: All hooks, codecaves, and script patches in mods\01_guardian_spirits.txt are applied directly to the game's memory at runtime using standard Windows APIs (such as VirtualAlloc and VirtualProtect). Automated scanners often mistake this behavior for malware injection.
+- Unsigned Binary: Like most independent open-source game mods, dinput8.dll does not carry a paid commercial code-signing certificate, which causes Windows SmartScreen and Defender to treat newly compiled builds with extra caution.
+
+Safety & Verification:
+- dinput8.dll was written cleanly from scratch specifically for this mod loader and contains zero third-party binaries, network calls, or telemetry.
+- All mod logic, memory addresses, and UI definitions are human-readable in plain text inside mods\01_guardian_spirits.txt and modloader.ini.
+- Release SHA-256: 50bf2bd1ee38937b9704361386fb26dbe56b14e17d01eecc7fdfc65b96ab8274
+- VirusTotal Scan: https://www.virustotal.com/gui/file/50bf2bd1ee38937b9704361386fb26dbe56b14e17d01eecc7fdfc65b96ab8274
+- If Windows Defender quarantines dinput8.dll, you can restore it and add an exclusion for your Xanadu Next installation folder in Windows Security -> Virus & threat protection -> Manage settings -> Exclusions.
+
+
+  this issue is SPECIFICALLY only with the 32 bit version of the loader. i have submitted the file to bitdefender and microsoft for clearance, hopefully i can take this warning shit down soon.
+
+
 TxtModLoader — Universal .txt Mod Loader
 ==========================================
 
