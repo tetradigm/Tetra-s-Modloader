@@ -32,6 +32,7 @@ jobs:
         run: |
           Get-ChildItem -Filter "*.md" | Copy-Item -Destination "dist\" -ErrorAction SilentlyContinue
           Get-ChildItem -Filter "LICENSE*" | Copy-Item -Destination "dist\" -ErrorAction SilentlyContinue
+          if (Test-Path "00_example_template.txt") { Copy-Item "00_example_template.txt" "dist\mods\" }
 
           $x64Hash = (Get-FileHash -Path "dist\x64\version.dll" -Algorithm SHA256).Hash
           $x86Hash = (Get-FileHash -Path "dist\x86\version.dll" -Algorithm SHA256).Hash
