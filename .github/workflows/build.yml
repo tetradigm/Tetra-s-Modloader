@@ -3,8 +3,8 @@ name: Build and Release TxtModLoader
 on:
   push:
     branches: [ main, master ]
-    tags:
-      - 'v*'
+  release:
+    types: [ published ]
   workflow_dispatch:
 
 permissions:
@@ -47,11 +47,10 @@ jobs:
           name: TxtModLoader
           path: TxtModLoader.zip
 
-      - name: Create Public GitHub Release (On Version Tags)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach Files to GitHub Release
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: |
             TxtModLoader.zip
             dist/SHA256SUMS.txt
-          generate_release_notes: true
