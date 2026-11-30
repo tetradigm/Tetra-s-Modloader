@@ -30,9 +30,8 @@ jobs:
       - name: Package Release Files and SHA-256 Checksums
         shell: pwsh
         run: |
-          if (Test-Path "README.md") { Copy-Item "README.md" "dist\" }
-          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "dist\" }
-          Get-ChildItem -Filter "*GUIDE*.md" | Copy-Item -Destination "dist\"
+          Get-ChildItem -Filter "*.md" | Copy-Item -Destination "dist\" -ErrorAction SilentlyContinue
+          Get-ChildItem -Filter "LICENSE*" | Copy-Item -Destination "dist\" -ErrorAction SilentlyContinue
 
           $x64Hash = (Get-FileHash -Path "dist\x64\version.dll" -Algorithm SHA256).Hash
           $x86Hash = (Get-FileHash -Path "dist\x86\version.dll" -Algorithm SHA256).Hash
