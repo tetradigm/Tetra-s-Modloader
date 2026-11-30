@@ -4,7 +4,6 @@
           if (Test-Path "README.md") { Copy-Item "README.md" "dist\" }
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" "dist\" }
           Get-ChildItem -Filter "*GUIDE*.md" | Copy-Item -Destination "dist\"
-
           $x64Hash = (Get-FileHash -Path "dist\x64\version.dll" -Algorithm SHA256).Hash
           $x86Hash = (Get-FileHash -Path "dist\x86\version.dll" -Algorithm SHA256).Hash
           "x64/version.dll : $x64Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8
