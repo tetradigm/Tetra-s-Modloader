@@ -1,0 +1,95 @@
+; ============================================================================
+; TxtModLoader Example Template (Disabled by default: enabled = false)
+; Copy & rename to e.g. 01_my_mod.txt and set enabled = true to activate.
+; ============================================================================
+
+[Mod]
+name = "Example Game Mod"
+enabled = false
+; exe = "Game.exe"
+; image_base = 0x140000000
+; wait_anchor = va(0x1407684D0)
+; wait_bytes = "44 0F B7 D2 4C 8B C9 B9"
+; wait_timeout_ms = 30000
+
+[Vars]
+$EnableTweaks = 1
+$ExpMultiplier = 2.0
+$MaxItems = 255
+
+[Symbol]
+; @CalcExp = aob("48 89 5C 24 ?? 57 48 83 EC 20")
+; @GetFol = va(0x1407563F0)
+
+[Patch]
+name = "Example Byte/Value Patch"
+if = $EnableTweaks == 1
+target = va(0x140123456)
+expected = "B8 14 00 00 00"
+offset = 1
+u32 = $MaxItems
+
+[Codecave]
+name = "Example Inline Assembly Cave"
+if = $EnableTweaks == 1
+target = va(0x140234567)
+expected = "48 8B 41 10 89 42 04"
+stolen = auto
+asm = {
+    mov rax, qword ptr [rcx + 0x10]
+    cmp eax, 0x7FFF
+    jle .ok
+    mov eax, 0x7FFF
+.ok:
+    mov dword ptr [rdx + 0x04], eax
+}
+
+[Hook]
+name = "Example Function Hook"
+if = $ExpMultiplier != 1.0
+target = va(0x140345678)
+on_enter = {
+    arg2 = int(arg2 * $ExpMultiplier)
+}
+on_leave = {
+    ; ret = ret * 2
+}
+
+[Trace]
+name = "Example RE Probe (Log Only)"
+if = false
+target = va(0x140345678)
+max_hits = 25
+message = "caller={caller:x} arg1={arg1:x} arg2={arg2}"
+
+[Tick]
+name = "Example Periodic Memory Lock"
+if = false
+interval_ms = 100
+code = {
+    ; ptr = u64[exe + 0x123450]
+    ; if (is_readable(ptr, 8)) { u32[ptr + 0x20] = 999 }
+}
+
+[Hotkey]
+name = "Toggle Tweaks"
+key = "F2"
+toggle = $EnableTweaks
+beep = true
+
+[Window]
+; borderless = true
+; width = 0
+; height = 0
+; prevent_topmost = true
+
+[UI]
+tab = "General Tweaks"
+widgets = {
+    header("Gameplay Multipliers")
+    checkbox("Enable Tweaks", var=$EnableTweaks, reload=true)
+    slider_float("EXP Multiplier", var=$ExpMultiplier, min=0.0, max=10.0, fmt="%.1fx")
+    slider_int("Max Item Cap", var=$MaxItems, min=20, max=255)
+    ; input_int("Player Gold", mem=u32[exe + 0x123450], min=0, max=9999999, freeze=true)
+    button("Reload Mods", on_click={ reload_mods() })
+}
