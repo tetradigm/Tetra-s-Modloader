@@ -1,0 +1,16 @@
+[Codecave]
+name = "ClampStatCave"
+target = aob("89 C8 90 90 90 90 90 90 90 90", section=".tcode")
+expected = "89 C8 90 90 90 90 90 90 90 90"
+asm = {
+    mov eax, ecx
+    test eax, eax
+    jns .check_hi
+    xor eax, eax
+.check_hi:
+    cmp eax, $StatCap
+    jle .done
+    mov eax, $StatCap
+.done:
+    ret
+}

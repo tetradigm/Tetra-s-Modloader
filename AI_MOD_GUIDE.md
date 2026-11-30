@@ -59,7 +59,8 @@ Language inside `{ ... }`:
   - `skip_original()` / `jump(addr)` — skips stolen bytes or jumps elsewhere.
   - `call(fnAddr, [abi,] a1..a8)` / `fcall(...)` — calls an internal game function.
   - `log("fmt {arg1:x} {ret}", ...)` | `beep([freq, ms])`.
-  - Helpers: `min, max, clamp, abs, round, floor, ceil, int, uint, float, is_readable(addr, len), str(addr), wstr(addr), str_eq, str_icontains, write_str(addr, s, maxBytes)`.
+  - Helpers: `min, max, clamp, abs, round, floor, ceil, int, uint, float, is_readable(addr, len), str(addr), wstr(addr), str_eq, str_ieq, str_icontains, str_len, write_str(addr, s, maxBytes), select(cond, a, b), pick(idx, v0, v1, ...), tick_ms(), buf(id, size), alloc(size), memcpy(dst, src, len), memset(dst, byte, len), memcmp(a, b, len), write_hex(dst, "AA BB ...")`.
+  - Note: inside `{ ... }` code/widget blocks, use `//` or `#` for comments (never `;`, which separates statements).
 
 ### `[Trace]` (Zero-code RE logger)
 Keys: `name`, `if`, `target`, `offset`, `call_site`, `abi`, `max_hits = 100`, `throttle_ms = 0`, `condition = <expr>`, `message = "caller={caller:x} arg1={arg1:x}"`, `stack_frames = 0`.
@@ -91,5 +92,10 @@ Widgets inside `widgets = { ... }`:
 - `input_text("Label", var=$Var | mem=ascii[addr], max_len=64)`
 - `combo("Label", var=$Var | mem=u8[addr], options="0:Off,1:Low,2:High")`
 - `button("Label", on_click={ ... }, reload=false)`
-- Optional named args on any widget: `tooltip="..."`, `if=<expr>`, `same_line=true`.
+- `progress_bar("Label", cur=<expr>, max=<expr>, text="...", color=0xRRGGBB, height=18)`
+- Optional named args on widgets: `tooltip="..."`, `if=<expr>`, `same_line=true`, `color=<expr>` (on `label` and `progress_bar`).
 - Built-in VM helpers for buttons/hotkeys: `reload_mods()`, `toggle_gui()`.
+
+### `[HUD]` (Always-On Pass-Through Corner Overlay)
+Renders even while the `F10` menu is closed without capturing mouse/keyboard input. Multiple `[HUD]` panels in the same corner stack automatically.
+- Keys: `name = "..."`, `if = <expr>` (evaluated live per frame!), `corner = <expr>` (`0=TL, 1=TR, 2=BL, 3=BR`), `alpha = 0.82`, `width = 290`, `widgets = { ... }` (supports `header`, `separator`, `same_line`, `spacing`, `begin_group`, `end_group`, `label`, `progress_bar`).

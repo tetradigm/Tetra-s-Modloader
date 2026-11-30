@@ -1,0 +1,123 @@
+[Mod]
+name = "TxtModLoader Test Suite"
+enabled = true
+wait_anchor = aob("44 0F B7 D2 4C 8B C9 C3", section=".tcode")
+wait_bytes = "44 0F B7 D2 4C 8B C9 C3"
+wait_timeout_ms = 5000
+
+[Vars]
+$EnableItemPatch = 1
+$ItemCap = 255
+$ExpMultiplier = 2.0
+$MoveSpeedMult = 3.0
+$StatCap = 32767
+$HudEnabled = 1
+$HudCorner = 1
+
+[Symbol]
+@HelperAdd = export("exe", "Test_HelperAdd")
+@PlayerPtrFn = export("exe", "Test_GetPlayerPtr")
+@MoveCallSite = aob("E8 ?? ?? ?? ??", section=".tcode")
+
+[Patch]
+name = "ItemCapPatch"
+if = $EnableItemPatch == 1
+target = aob("B8 14 00 00 00 C3", section=".tcode")
+expected = "B8 14 00 00 00 C3"
+offset = 1
+u32 = $ItemCap
+
+[Hook]
+name = "ScaleExpHook"
+target = export("exe", "Test_CalcExp")
+on_enter = {
+    arg2 = int(arg2 * $ExpMultiplier)
+}
+on_leave = {
+    bonus = call(@HelperAdd, 10, 5)
+    ret = ret + bonus
+}
+
+[Hook]
+name = "UnlockTrophiesHook"
+target = export("exe", "Test_IsTrophyUnlocked")
+abi = stdcall
+stack_bytes = 8
+on_enter = {
+    return_val(1)
+}
+
+[Hook]
+name = "FloatLeaveHook"
+target = export("exe", "Test_GetFloatValue")
+on_leave = {
+    fret = fret * 2.5
+}
+
+[Hook]
+name = "FloatEarlyHook"
+target = export("exe", "Test_ReturnEarlyFloat")
+on_enter = {
+    freturn_val(7.5)
+}
+
+[Hook]
+name = "MoveCallSiteHook"
+target = @MoveCallSite
+call_site = true
+on_leave = {
+    f32[arg3 + 0] = f32[arg3 + 0] * $MoveSpeedMult
+    f32[arg3 + 4] = f32[arg3 + 4] * $MoveSpeedMult
+    f32[arg3 + 8] = f32[arg3 + 8] * $MoveSpeedMult
+}
+
+[Trace]
+name = "ProbeTest"
+target = export("exe", "Test_TraceProbe")
+max_hits = 5
+message = "id={arg1} tag={str(arg2)}"
+
+[Tick]
+name = "ShieldLockTick"
+interval_ms = 50
+code = {
+    p = call(@PlayerPtrFn)
+    if (is_readable(p, 4)) {
+        u32[p + 0] = 999
+    }
+    b = buf(1, 256)
+    if (b != 0 && u32[b + 0] == 0) {
+        write_hex(b + 16, "41 42 43 00")
+        memset(b + 32, 0x5A, 4)
+        memcpy(b + 40, b + 16, 4)
+        if (memcmp(b + 16, b + 40, 4) == 0 && tick_ms() > 0 && str(b + 40) == "ABC") {
+            u32[b + 0] = 1
+            $VmCheck = pick(1, "zero", "OK", "two") + "_" + select(1 == 1, "yes", "no")
+            log("VM helper test: {$VmCheck}")
+        }
+    }
+}
+
+[HUD]
+name = "TestStatusHud"
+if = $HudEnabled == 1
+corner = $HudCorner
+alpha = 0.80
+width = 260
+widgets = {
+    header("Test HUD ({$VmCheck})")
+    progress_bar("Player Shield", cur=u32[call(@PlayerPtrFn) + 0], max=1000, text="Shield {u32[call(@PlayerPtrFn) + 0]}/1000", color=select(u32[call(@PlayerPtrFn) + 0] >= 500, 0x44CC66, 0xCC4444))
+    label("Tick: {tick_ms()}", color=0xAADDFF)
+}
+
+[UI]
+tab = "Suite Controls"
+widgets = {
+    header("Test Mod Controls")
+    checkbox("Enable Item Cap", var=$EnableItemPatch, reload=true)
+    slider_float("EXP Multiplier", var=$ExpMultiplier, min=1.0, max=10.0, fmt="%.1fx")
+    input_int("Player Shield", mem=u32[call(@PlayerPtrFn) + 0], min=0, max=9999, freeze=true)
+    progress_bar("Shield Bar", cur=u32[call(@PlayerPtrFn) + 0], max=1000, color=0x55AAEE)
+    label("Live Shield: {u32[call(@PlayerPtrFn) + 0]}")
+    button("Trigger Reload", on_click={ reload_mods() })
+}
