@@ -39,7 +39,7 @@ jobs:
           "x64/version.dll : $x64Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8
           "x86/version.dll : $x86Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Append -Encoding utf8
 
-          Compress-Archive -Path "dist\*" -DestinationPath "Universal-Proxy-ModLoader.zip" -Force
+          Compress-Archive -Path "dist\*" -DestinationPath "TxtModLoader.zip" -Force
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v5
