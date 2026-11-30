@@ -1,40 +1,57 @@
-name: Build Proxy DLL (x64 & x86)
+name: Build and Release Proxy DLL
 
 on:
   push:
     branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+    tags:
+      - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build-and-test:
+  build-and-release:
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
-      - name: Run build.ps1 (Compile & Test x64/x86)
+      - name: Run build.ps1 (Compile x64/x86)
         shell: pwsh
         run: ./build.ps1
 
-      - name: Generate SHA-256 Checksums
+      - name: Package Release Files and SHA-256 Checksums
         shell: pwsh
         run: |
+          if (Test-Path "README.md") { Copy-Item "README.md" "dist\" }
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "dist\" }
+          Get-ChildItem -Filter "*GUIDE*.md" | Copy-Item -Destination "dist\"
+
           $x64Hash = (Get-FileHash -Path "dist\x64\version.dll" -Algorithm SHA256).Hash
           $x86Hash = (Get-FileHash -Path "dist\x86\version.dll" -Algorithm SHA256).Hash
           "x64/version.dll : $x64Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8
           "x86/version.dll : $x86Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Append -Encoding utf8
-          Get-Content "dist\SHA256SUMS.txt"
 
-      - name: Upload Built DLLs as Artifact
-        uses: actions/upload-artifact@v4
+          Compress-Archive -Path "dist\*" -DestinationPath "Universal-Proxy-ModLoader.zip" -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v5
         with:
-          name: Universal-Proxy-ModLoader
-          path: dist/
+          name: TxtModLoader
+          path: TxtModLoader.zip
+
+      - name: Create Public GitHub Release (On Version Tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            TxtModLoader.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
