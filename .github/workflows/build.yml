@@ -1,9 +1,39 @@
+name: Build and Release TxtModLoader
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Run build.ps1 (Compile x64/x86)
+        shell: pwsh
+        run: ./build.ps1
+
       - name: Package Release Files and SHA-256 Checksums
         shell: pwsh
         run: |
           if (Test-Path "README.md") { Copy-Item "README.md" "dist\" }
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" "dist\" }
           Get-ChildItem -Filter "*GUIDE*.md" | Copy-Item -Destination "dist\"
+
           $x64Hash = (Get-FileHash -Path "dist\x64\version.dll" -Algorithm SHA256).Hash
           $x86Hash = (Get-FileHash -Path "dist\x86\version.dll" -Algorithm SHA256).Hash
           "x64/version.dll : $x64Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8
