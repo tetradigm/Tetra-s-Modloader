@@ -1,0 +1,40 @@
+name: Build Proxy DLL (x64 & x86)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run build.ps1 (Compile & Test x64/x86)
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Generate SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $x64Hash = (Get-FileHash -Path "dist\x64\version.dll" -Algorithm SHA256).Hash
+          $x86Hash = (Get-FileHash -Path "dist\x86\version.dll" -Algorithm SHA256).Hash
+          "x64/version.dll : $x64Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8
+          "x86/version.dll : $x86Hash" | Out-File -FilePath "dist\SHA256SUMS.txt" -Append -Encoding utf8
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload Built DLLs as Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Universal-Proxy-ModLoader
+          path: dist/
