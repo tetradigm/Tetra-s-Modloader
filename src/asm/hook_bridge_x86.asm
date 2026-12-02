@@ -16,12 +16,12 @@ TML_HookEnterThunk PROC
     ;   [ESP] = original EAX
     ;   ESP + 4 = original ESP at hook site
     pushfd
-    sub esp, 0B0h
+    sub esp, 0C0h
     ; Layout:
-    ;   [esp + 00h..AFh] = CpuContext (176 bytes)
-    ;   [esp + B0h]      = orig EFLAGS
-    ;   [esp + B4h]      = orig EAX
-    ;   [esp + B8h]      = orig ESP
+    ;   [esp + 00h..BFh] = CpuContext (192 bytes)
+    ;   [esp + C0h]      = orig EFLAGS
+    ;   [esp + C4h]      = orig EAX
+    ;   [esp + C8h]      = orig ESP
 
     mov [esp + 04h], ebx
     mov [esp + 08h], ecx
@@ -29,24 +29,26 @@ TML_HookEnterThunk PROC
     mov [esp + 10h], esi
     mov [esp + 14h], edi
     mov [esp + 18h], ebp
-    lea ebx, [esp + 0B8h]
+    lea ebx, [esp + 0C8h]
     mov [esp + 1Ch], ebx
-    mov ecx, [esp + 0B0h]
+    mov ecx, [esp + 0C0h]
     mov [esp + 20h], ecx
-    mov ecx, [esp + 0B4h]
+    mov ecx, [esp + 0C4h]
     mov [esp + 00h], ecx
     mov dword ptr [esp + 24h], 0
     mov dword ptr [esp + 28h], 0
     mov dword ptr [esp + 2Ch], 0
+    mov dword ptr [esp + 30h], 0
+    mov dword ptr [esp + 34h], 0
 
-    movups xmmword ptr [esp + 30h], xmm0
-    movups xmmword ptr [esp + 40h], xmm1
-    movups xmmword ptr [esp + 50h], xmm2
-    movups xmmword ptr [esp + 60h], xmm3
-    movups xmmword ptr [esp + 70h], xmm4
-    movups xmmword ptr [esp + 80h], xmm5
-    movups xmmword ptr [esp + 90h], xmm6
-    movups xmmword ptr [esp + 0A0h], xmm7
+    movups xmmword ptr [esp + 40h], xmm0
+    movups xmmword ptr [esp + 50h], xmm1
+    movups xmmword ptr [esp + 60h], xmm2
+    movups xmmword ptr [esp + 70h], xmm3
+    movups xmmword ptr [esp + 80h], xmm4
+    movups xmmword ptr [esp + 90h], xmm5
+    movups xmmword ptr [esp + 0A0h], xmm6
+    movups xmmword ptr [esp + 0B0h], xmm7
 
     mov ebx, esp
     push ebx
@@ -61,17 +63,17 @@ TML_HookEnterThunk PROC
 
     cmp dword ptr [esp + 28h], 0
     je @F
-    fld dword ptr [esp + 2Ch]
+    fld qword ptr [esp + 30h]
 @@:
 
-    movups xmm0, xmmword ptr [esp + 30h]
-    movups xmm1, xmmword ptr [esp + 40h]
-    movups xmm2, xmmword ptr [esp + 50h]
-    movups xmm3, xmmword ptr [esp + 60h]
-    movups xmm4, xmmword ptr [esp + 70h]
-    movups xmm5, xmmword ptr [esp + 80h]
-    movups xmm6, xmmword ptr [esp + 90h]
-    movups xmm7, xmmword ptr [esp + 0A0h]
+    movups xmm0, xmmword ptr [esp + 40h]
+    movups xmm1, xmmword ptr [esp + 50h]
+    movups xmm2, xmmword ptr [esp + 60h]
+    movups xmm3, xmmword ptr [esp + 70h]
+    movups xmm4, xmmword ptr [esp + 80h]
+    movups xmm5, xmmword ptr [esp + 90h]
+    movups xmm6, xmmword ptr [esp + 0A0h]
+    movups xmm7, xmmword ptr [esp + 0B0h]
 
     mov eax, [esp + 20h]
     push eax
@@ -87,6 +89,11 @@ TML_HookEnterThunk PROC
     mov esp, [esp + 1Ch]
     jmp dword ptr [esp - 4]
 TML_HookEnterThunk ENDP
+
+PUBLIC TML_HookEnterThunkEnd
+TML_HookEnterThunkEnd PROC
+    ret
+TML_HookEnterThunkEnd ENDP
 
 PUBLIC TML_HookLeaveThunk
 TML_HookLeaveThunk PROC
@@ -106,6 +113,8 @@ TML_HookLeaveThunk PROC
     mov dword ptr [esp + 0Ch], 0
     mov dword ptr [esp + 10h], 0
     mov dword ptr [esp + 14h], 0
+    mov dword ptr [esp + 18h], 0
+    mov dword ptr [esp + 1Ch], 0
     mov dword ptr [esp + 60h], 0
     movups xmmword ptr [esp + 20h], xmm0
     movups xmmword ptr [esp + 30h], xmm1
@@ -123,6 +132,7 @@ TML_HookLeaveThunk PROC
     cmp edx, 3
     je @F
     fst dword ptr [esp + 14h]
+    fst qword ptr [esp + 18h]
     mov dword ptr [esp + 60h], 1
 @@:
     fldenv [esp + 40h]
@@ -136,15 +146,20 @@ TML_HookLeaveThunk PROC
     mov eax, [esp + 0Ch]
     mov [esp + 68h], eax
 
-    ; If on_leave wrote fpu_ret (hasFpuRet != 0), replace st(0)
+    ; If on_leave wrote fpu_ret / dret (hasFpuRet != 0), replace st(0)
     cmp dword ptr [esp + 10h], 0
-    je @F
+    je DoneFpuLeave
     cmp dword ptr [esp + 60h], 0
     je LoadNewFpu
     fstp st(0)
 LoadNewFpu:
+    cmp dword ptr [esp + 10h], 2
+    je LoadNewFpuD
     fld dword ptr [esp + 14h]
-@@:
+    jmp DoneFpuLeave
+LoadNewFpuD:
+    fld qword ptr [esp + 18h]
+DoneFpuLeave:
 
     mov eax, [esp + 08h]
     push eax

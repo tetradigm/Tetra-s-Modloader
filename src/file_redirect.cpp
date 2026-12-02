@@ -13,6 +13,7 @@ std::mutex g_cfgMutex;
 std::vector<RedirectRule> g_rules;
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_hasRules{false};
 std::atomic<bool> g_traceOpens{false};
 std::wstring g_traceFilter = L"*";
 
@@ -65,7 +66,7 @@ bool InstallPrivateApiHook(const char* procName, void* detour, FnPtr& outOrig) {
         return false;
     }
 
-    uint8_t* cave = mem::AllocCaveNear(targetAddr, 128);
+    uint8_t* cave = mem::AllocPersistentCaveNear(targetAddr, 128);
     if (!cave) {
         logger::LogWarn("FileRedirect: AllocCaveNear failed for %s", procName);
         return false;
@@ -101,9 +102,58 @@ bool InstallPrivateApiHook(const char* procName, void* detour, FnPtr& outOrig) {
     return true;
 }
 
+bool SafeReadAnsi(const char* src, char* dst, size_t cap, size_t* outLen) {
+    if (!src || !dst || cap == 0) return false;
+    __try {
+        size_t i = 0;
+        for (; i + 1 < cap; ++i) {
+            char c = src[i];
+            dst[i] = c;
+            if (c == '\0') {
+                if (outLen) *outLen = i;
+                return i > 0;
+            }
+        }
+        dst[cap - 1] = '\0';
+        if (outLen) *outLen = cap - 1;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        dst[0] = '\0';
+        if (outLen) *outLen = 0;
+        return false;
+    }
+}
+
+bool SafeReadWide(const wchar_t* src, wchar_t* dst, size_t cap, size_t* outLen) {
+    if (!src || !dst || cap == 0) return false;
+    __try {
+        size_t i = 0;
+        for (; i + 1 < cap; ++i) {
+            wchar_t c = src[i];
+            dst[i] = c;
+            if (c == L'\0') {
+                if (outLen) *outLen = i;
+                return i > 0;
+            }
+        }
+        dst[cap - 1] = L'\0';
+        if (outLen) *outLen = cap - 1;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        dst[0] = L'\0';
+        if (outLen) *outLen = 0;
+        return false;
+    }
+}
+
 std::wstring NormalizePathSlashes(const wchar_t* input) {
     if (!input) return L"";
-    std::wstring s(input);
+    wchar_t buf[4096];
+    size_t len = 0;
+    if (!SafeReadWide(input, buf, sizeof(buf) / sizeof(buf[0]), &len)) {
+        return L"";
+    }
+    std::wstring s(buf, len);
     for (wchar_t& ch : s) {
         if (ch == L'/') ch = L'\\';
     }
@@ -117,11 +167,16 @@ std::wstring NormalizePathSlashes(const wchar_t* input) {
 }
 
 std::wstring AnsiToWide(const char* input) {
-    if (!input || !*input) return L"";
-    int n = MultiByteToWideChar(CP_ACP, 0, input, -1, nullptr, 0);
+    if (!input) return L"";
+    char buf[4096];
+    size_t len = 0;
+    if (!SafeReadAnsi(input, buf, sizeof(buf), &len)) {
+        return L"";
+    }
+    int n = MultiByteToWideChar(CP_ACP, 0, buf, static_cast<int>(len), nullptr, 0);
     if (n <= 0) return L"";
-    std::wstring out(static_cast<size_t>(n - 1), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, input, -1, &out[0], n);
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, buf, static_cast<int>(len), &out[0], n);
     return out;
 }
 
@@ -232,14 +287,19 @@ HANDLE WINAPI Detour_CreateFileW(
     DWORD dwCreationDisposition,
     DWORD dwFlagsAndAttributes,
     HANDLE hTemplateFile) {
-    if (!t_inHook && g_active.load(std::memory_order_acquire) && lpFileName) {
+    if (!t_inHook && g_active.load(std::memory_order_acquire) &&
+        (g_hasRules.load(std::memory_order_acquire) || g_traceOpens.load(std::memory_order_relaxed)) &&
+        lpFileName) {
+        DWORD savedErr = GetLastError();
         InHookGuard guard;
         std::wstring redir;
         if (TryResolveRedirect(lpFileName, redir)) {
+            SetLastError(savedErr);
             return g_origCreateFileW(redir.c_str(), dwDesiredAccess, dwShareMode,
                                      lpSecurityAttributes, dwCreationDisposition,
                                      dwFlagsAndAttributes, hTemplateFile);
         }
+        SetLastError(savedErr);
     }
     return g_origCreateFileW(lpFileName, dwDesiredAccess, dwShareMode,
                              lpSecurityAttributes, dwCreationDisposition,
@@ -254,15 +314,20 @@ HANDLE WINAPI Detour_CreateFileA(
     DWORD dwCreationDisposition,
     DWORD dwFlagsAndAttributes,
     HANDLE hTemplateFile) {
-    if (!t_inHook && g_active.load(std::memory_order_acquire) && lpFileName && g_origCreateFileW) {
+    if (!t_inHook && g_active.load(std::memory_order_acquire) &&
+        (g_hasRules.load(std::memory_order_acquire) || g_traceOpens.load(std::memory_order_relaxed)) &&
+        lpFileName && g_origCreateFileW) {
+        DWORD savedErr = GetLastError();
         InHookGuard guard;
         std::wstring wide = AnsiToWide(lpFileName);
         std::wstring redir;
         if (!wide.empty() && TryResolveRedirect(wide, redir)) {
+            SetLastError(savedErr);
             return g_origCreateFileW(redir.c_str(), dwDesiredAccess, dwShareMode,
                                      lpSecurityAttributes, dwCreationDisposition,
                                      dwFlagsAndAttributes, hTemplateFile);
         }
+        SetLastError(savedErr);
     }
     return g_origCreateFileA(lpFileName, dwDesiredAccess, dwShareMode,
                              lpSecurityAttributes, dwCreationDisposition,
@@ -270,24 +335,34 @@ HANDLE WINAPI Detour_CreateFileA(
 }
 
 DWORD WINAPI Detour_GetFileAttributesW(LPCWSTR lpFileName) {
-    if (!t_inHook && g_active.load(std::memory_order_acquire) && lpFileName) {
+    if (!t_inHook && g_active.load(std::memory_order_acquire) &&
+        (g_hasRules.load(std::memory_order_acquire) || g_traceOpens.load(std::memory_order_relaxed)) &&
+        lpFileName) {
+        DWORD savedErr = GetLastError();
         InHookGuard guard;
         std::wstring redir;
         if (TryResolveRedirect(lpFileName, redir)) {
+            SetLastError(savedErr);
             return g_origGetFileAttrW(redir.c_str());
         }
+        SetLastError(savedErr);
     }
     return g_origGetFileAttrW(lpFileName);
 }
 
 DWORD WINAPI Detour_GetFileAttributesA(LPCSTR lpFileName) {
-    if (!t_inHook && g_active.load(std::memory_order_acquire) && lpFileName && g_origGetFileAttrW) {
+    if (!t_inHook && g_active.load(std::memory_order_acquire) &&
+        (g_hasRules.load(std::memory_order_acquire) || g_traceOpens.load(std::memory_order_relaxed)) &&
+        lpFileName && g_origGetFileAttrW) {
+        DWORD savedErr = GetLastError();
         InHookGuard guard;
         std::wstring wide = AnsiToWide(lpFileName);
         std::wstring redir;
         if (!wide.empty() && TryResolveRedirect(wide, redir)) {
+            SetLastError(savedErr);
             return g_origGetFileAttrW(redir.c_str());
         }
+        SetLastError(savedErr);
     }
     return g_origGetFileAttrA(lpFileName);
 }
@@ -296,12 +371,17 @@ BOOL WINAPI Detour_GetFileAttributesExW(
     LPCWSTR lpFileName,
     GET_FILEEX_INFO_LEVELS fInfoLevelId,
     LPVOID lpFileInformation) {
-    if (!t_inHook && g_active.load(std::memory_order_acquire) && lpFileName) {
+    if (!t_inHook && g_active.load(std::memory_order_acquire) &&
+        (g_hasRules.load(std::memory_order_acquire) || g_traceOpens.load(std::memory_order_relaxed)) &&
+        lpFileName) {
+        DWORD savedErr = GetLastError();
         InHookGuard guard;
         std::wstring redir;
         if (TryResolveRedirect(lpFileName, redir)) {
+            SetLastError(savedErr);
             return g_origGetFileAttrExW(redir.c_str(), fInfoLevelId, lpFileInformation);
         }
+        SetLastError(savedErr);
     }
     return g_origGetFileAttrExW(lpFileName, fInfoLevelId, lpFileInformation);
 }
@@ -310,13 +390,18 @@ BOOL WINAPI Detour_GetFileAttributesExA(
     LPCSTR lpFileName,
     GET_FILEEX_INFO_LEVELS fInfoLevelId,
     LPVOID lpFileInformation) {
-    if (!t_inHook && g_active.load(std::memory_order_acquire) && lpFileName && g_origGetFileAttrExW) {
+    if (!t_inHook && g_active.load(std::memory_order_acquire) &&
+        (g_hasRules.load(std::memory_order_acquire) || g_traceOpens.load(std::memory_order_relaxed)) &&
+        lpFileName && g_origGetFileAttrExW) {
+        DWORD savedErr = GetLastError();
         InHookGuard guard;
         std::wstring wide = AnsiToWide(lpFileName);
         std::wstring redir;
         if (!wide.empty() && TryResolveRedirect(wide, redir)) {
+            SetLastError(savedErr);
             return g_origGetFileAttrExW(redir.c_str(), fInfoLevelId, lpFileInformation);
         }
+        SetLastError(savedErr);
     }
     return g_origGetFileAttrExA(lpFileName, fInfoLevelId, lpFileInformation);
 }
@@ -348,6 +433,7 @@ void Configure(
         g_rules = rules;
         g_traceFilter = traceFilter.empty() ? L"*" : Utf8ToWide(traceFilter);
     }
+    g_hasRules.store(!rules.empty(), std::memory_order_release);
     g_traceOpens.store(traceFileOpens, std::memory_order_release);
 
     if (needHooks) {

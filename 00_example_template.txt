@@ -21,9 +21,14 @@ $MaxItems = 255
 ; @CalcExp = aob("48 89 5C 24 ?? 57 48 83 EC 20")
 ; @GetFol = va(0x1407563F0)
 
+[Data]
+name = "Flags"
+size = 64
+init = "01 00 00 00"
+
 [Patch]
 name = "Example Byte/Value Patch"
-if = $EnableTweaks == 1
+enabled_if = $EnableTweaks == 1
 target = va(0x140123456)
 expected = "B8 14 00 00 00"
 offset = 1
@@ -31,28 +36,33 @@ u32 = $MaxItems
 
 [Codecave]
 name = "Example Inline Assembly Cave"
-if = $EnableTweaks == 1
+enabled_if = $EnableTweaks == 1
 target = va(0x140234567)
 expected = "48 8B 41 10 89 42 04"
 stolen = auto
 asm = {
+    // Use &$VarName or @data:Flags to read live values without hot-reloading,
+    // and constant math such as $MaxItems - 1 in immediates/displacements.
     mov rax, qword ptr [rcx + 0x10]
-    cmp eax, 0x7FFF
+    cmp eax, $MaxItems - 1
     jle .ok
-    mov eax, 0x7FFF
+    mov eax, dword ptr [&$MaxItems]
 .ok:
     mov dword ptr [rdx + 0x04], eax
 }
 
 [Hook]
 name = "Example Function Hook"
-if = $ExpMultiplier != 1.0
+enabled_if = $ExpMultiplier != 1.0
+; filter = arg1 != 0
 target = va(0x140345678)
 on_enter = {
     arg2 = int(arg2 * $ExpMultiplier)
 }
 on_leave = {
-    ; ret = ret * 2
+    // on_leave uses a per-fiber FLS shadow stack (safe across SwitchToFiber/DeleteFiber);
+    // avoid on_leave on functions that unwind via longjmp/SEH instead of returning normally.
+    // ret = ret * 2
 }
 
 [Trace]
@@ -67,8 +77,9 @@ name = "Example Periodic Memory Lock"
 if = false
 interval_ms = 100
 code = {
-    ; ptr = u64[exe + 0x123450]
-    ; if (is_readable(ptr, 8)) { u32[ptr + 0x20] = 999 }
+    // Inside { ... } blocks, always use // or # for comments (never ';').
+    // ptr = u64[exe + 0x123450]
+    // if (is_readable(ptr, 8)) { u32[ptr + 0x20] = 999 }
 }
 
 [Hotkey]
@@ -87,9 +98,9 @@ beep = true
 tab = "General Tweaks"
 widgets = {
     header("Gameplay Multipliers")
-    checkbox("Enable Tweaks", var=$EnableTweaks, reload=true)
+    checkbox("Enable Tweaks", var=$EnableTweaks)
     slider_float("EXP Multiplier", var=$ExpMultiplier, min=0.0, max=10.0, fmt="%.1fx")
     slider_int("Max Item Cap", var=$MaxItems, min=20, max=255)
-    ; input_int("Player Gold", mem=u32[exe + 0x123450], min=0, max=9999999, freeze=true)
+    // input_int("Player Gold", mem=u32[exe + 0x123450], min=0, max=9999999, freeze=true)
     button("Reload Mods", on_click={ reload_mods() })
 }

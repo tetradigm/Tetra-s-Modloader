@@ -69,39 +69,45 @@ struct alignas(16) CpuContext {
     uint32_t eflags;    // 0x20
     uint32_t target;    // 0x24
     uint32_t hasFpuRet; // 0x28
-    float fpuRet;       // 0x2C
-    uint8_t xmm[8][16]; // 0x30
+    uint32_t padFpu;    // 0x2C
+    double fpuRet;      // 0x30
+    uint64_t padFpu2;   // 0x38
+    uint8_t xmm[8][16]; // 0x40
 };
-static_assert(sizeof(CpuContext) == 0xB0, "CpuContext x86 size mismatch");
+static_assert(sizeof(CpuContext) == 0xC0, "CpuContext x86 size mismatch");
 static_assert(offsetof(CpuContext, esp) == 0x1C, "CpuContext x86 esp offset");
 static_assert(offsetof(CpuContext, target) == 0x24, "CpuContext x86 target offset");
-static_assert(offsetof(CpuContext, xmm) == 0x30, "CpuContext x86 xmm offset");
+static_assert(offsetof(CpuContext, fpuRet) == 0x30, "CpuContext x86 fpuRet offset");
+static_assert(offsetof(CpuContext, xmm) == 0x40, "CpuContext x86 xmm offset");
 
 struct alignas(16) LeaveContext {
     uint32_t eax;       // 0x00
     uint32_t edx;       // 0x04
     uint32_t eflags;    // 0x08
     uint32_t realRet;   // 0x0C
-    uint32_t hasFpuRet; // 0x10
+    uint32_t hasFpuRet; // 0x10 (1 = float32, 2 = float64)
     float fpuRet;       // 0x14
-    uint32_t pad[2];    // 0x18..0x1F
+    double fpuRetD;     // 0x18
     uint8_t xmm0[16];   // 0x20
     uint8_t xmm1[16];   // 0x30
 };
 static_assert(sizeof(LeaveContext) == 0x40, "LeaveContext x86 size mismatch");
 static_assert(offsetof(LeaveContext, realRet) == 0x0C, "LeaveContext x86 realRet offset");
+static_assert(offsetof(LeaveContext, fpuRetD) == 0x18, "LeaveContext x86 fpuRetD offset");
 #endif
 
 struct Value {
     enum class Kind : uint8_t { Int, Float, Str };
     Kind kind = Kind::Int;
+    bool isDouble = false;
     int64_t i = 0;
     double f = 0.0;
     std::string s;
 
     static Value MakeInt(int64_t v) { Value r; r.kind = Kind::Int; r.i = v; return r; }
     static Value MakeUInt(uint64_t v) { Value r; r.kind = Kind::Int; r.i = static_cast<int64_t>(v); return r; }
-    static Value MakeFloat(double v) { Value r; r.kind = Kind::Float; r.f = v; return r; }
+    static Value MakeFloat(double v) { Value r; r.kind = Kind::Float; r.f = v; r.isDouble = false; return r; }
+    static Value MakeDouble(double v) { Value r; r.kind = Kind::Float; r.f = v; r.isDouble = true; return r; }
     static Value MakeStr(std::string v) { Value r; r.kind = Kind::Str; r.s = std::move(v); return r; }
 
     bool AsBool() const {
@@ -127,21 +133,43 @@ struct Value {
     std::string AsString() const;
 };
 
+struct alignas(16) VarLiveSlot {
+    std::atomic<uint64_t> primary{0};  // +0x00: int64 for Int; zero-ext f32 bits for Float
+    std::atomic<int64_t>  iVal{0};     // +0x08: signed int64 value
+    std::atomic<uint32_t> f32Bits{0};  // +0x10: float32 bits
+    std::atomic<uint8_t>  kind{0};     // +0x14: 0=Int, 1=Float, 2=Str
+    std::atomic<uint8_t>  isDouble{0}; // +0x15: 0=f32, 1=f64
+    uint16_t pad = 0;                  // +0x16
+    std::atomic<uint64_t> f64Bits{0};  // +0x18: double64 bits
+};
+static_assert(sizeof(VarLiveSlot) == 32, "VarLiveSlot size mismatch");
+
 struct VarStore {
     std::mutex mutex;
     std::unordered_map<std::string, Value> globals; // lowercase name without $
+    std::unordered_map<std::string, VarLiveSlot*> slots; // persistent live slots, never freed
+    std::atomic<uint64_t> changeEpoch{1};
 
     void Clear();
     void Set(const std::string& name, const Value& v);
     bool Get(const std::string& name, Value& out);
+    VarLiveSlot* GetOrCreateSlot(const std::string& name);
+    VarLiveSlot* FindSlot(const std::string& name);
+    std::vector<std::pair<std::string, Value>> SnapshotAll();
+    uint64_t GetChangeEpoch() const { return changeEpoch.load(std::memory_order_acquire); }
 };
+
+uintptr_t GetOrAllocNamedBuf(int64_t id, size_t minSize = 65536u);
 
 // AST nodes for compiled expressions and statements
 struct ExprNode;
 struct StmtNode;
+struct CompiledTemplate;
 
 struct Program {
     std::vector<std::shared_ptr<StmtNode>> stmts;
+    uint32_t localCount = 0;
+    std::vector<std::string> localNames;
     bool empty() const { return stmts.empty(); }
 };
 
@@ -152,6 +180,14 @@ struct CompiledExpr {
 
 bool CompileExpression(const std::string& src, CompiledExpr& out, std::string& outError);
 bool CompileProgram(const std::string& src, Program& out, std::string& outError);
+std::shared_ptr<CompiledTemplate> CompileTemplate(
+    const std::string& tmpl,
+    VarStore* vars,
+    const mem::SymbolTable* syms);
+
+void BindExpression(CompiledExpr& expr, VarStore* vars, const mem::SymbolTable* syms);
+void BindProgram(Program& prog, VarStore* vars, const mem::SymbolTable* syms);
+void BindHookPrograms(Program& onEnter, Program& onLeave, VarStore* vars, const mem::SymbolTable* syms);
 
 // Standalone evaluation (used for `[Patch] if = ...`, `[Patch] u32 = ...`, `[Tick]`, `[Hotkey]`)
 struct ExecEnv {
@@ -165,24 +201,37 @@ struct ExecEnv {
     uintptr_t hookSiteVa = 0;
     uintptr_t callSiteTarget = 0;
     bool isCallSite = false;
-    std::unordered_map<std::string, Value> locals;
+    Value* fastLocals = nullptr;
+    uint32_t fastLocalCount = 0;
+    std::unordered_map<std::string, Value>* dynamicLocals = nullptr;
     std::array<Value, 8>* savedArgs = nullptr;
     int savedArgCount = 0;
 
     bool returnedEarly = false;
     bool skippedOriginal = false;
     uintptr_t customJumpTarget = 0;
+
+    ExecEnv() = default;
+    ~ExecEnv() { delete dynamicLocals; }
+    ExecEnv(const ExecEnv&) = delete;
+    ExecEnv& operator=(const ExecEnv&) = delete;
 };
 
 Value EvalExpr(const CompiledExpr& expr, ExecEnv& env);
 void ExecProgram(const Program& prog, ExecEnv& env);
 
 // Hook runtime descriptor used by TML_HookEnterThunk / TML_HookLeaveThunk
-struct HookRuntime {
+struct HookRuntime : public std::enable_shared_from_this<HookRuntime> {
     std::atomic<bool> active{true};
+    std::atomic<bool> liveEnabled{true};
     bool isCallSite = false;
     bool isTraceOnly = false;
+    bool hasNativeFilter = false;
     std::string name;
+
+    uint64_t generation = 0;
+    std::shared_ptr<std::atomic<int64_t>> genInFlight;
+    std::atomic<int64_t>* genInFlightRaw = nullptr;
 
     uintptr_t hookAddr = 0;
     size_t stolenLen = 0;
@@ -193,12 +242,16 @@ struct HookRuntime {
     CallAbi abi = CallAbi::Auto;
     int32_t stackBytes = 0;
 
+    CompiledExpr enabledIf;
+    CompiledExpr filterExpr;
     Program onEnter;
     Program onLeave;
+    uint32_t sharedLocalCount = 0;
 
     // Trace settings
     CompiledExpr traceCondition;
     std::string traceMessageTemplate;
+    std::shared_ptr<CompiledTemplate> traceCompiledMsg;
     uint32_t traceMaxHits = 100;
     uint32_t traceThrottleMs = 0;
     uint32_t traceStackFrames = 0;
@@ -206,12 +259,14 @@ struct HookRuntime {
     std::atomic<uint64_t> traceLastTickMs{0};
 
     VarStore* vars = nullptr;
-    const mem::SymbolTable* symbols = nullptr;
+    std::shared_ptr<const mem::SymbolTable> symbols;
 };
 
-// Allocates and installs a HookRuntime (survives in retired pool on hot-reload).
+// Allocates and installs a HookRuntime (survives in retired pool until generation drains).
 bool InstallHookRuntime(const std::shared_ptr<HookRuntime>& rt, std::string& outError);
 void DeactivateAllHooks();
+void TryReclaimRetiredHooks(uint32_t maxWaitMs);
+void ShutdownHookSystem();
 
 // Helper for formatted `{expr:x}` / `{expr:f}` / `{0}` messages
 std::string FormatInterpolated(const std::string& tmpl, ExecEnv& env, const std::vector<Value>* indexedArgs = nullptr);
@@ -220,10 +275,17 @@ std::string FormatInterpolated(const std::string& tmpl, ExecEnv& env, const std:
 
 extern "C" {
 void TML_HookEnterThunk();
+void TML_HookEnterThunkEnd();
 void TML_HookLeaveThunk();
 #ifdef TML_X64
 void DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ctx);
 void DispatchHookLeave(tml::vm::LeaveContext* lctx);
+void TML_InvokeX64(
+    uintptr_t fnAddr,
+    const uint64_t* gpArgs,
+    const uint64_t* xmmArgs,
+    uint64_t* outRax,
+    uint64_t* outXmm0);
 #else
 void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ctx);
 void __cdecl DispatchHookLeave(tml::vm::LeaveContext* lctx);

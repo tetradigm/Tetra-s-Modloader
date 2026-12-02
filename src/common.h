@@ -25,6 +25,14 @@
 
 namespace tml {
 
+struct LastErrorGuard {
+    DWORD saved;
+    LastErrorGuard() : saved(GetLastError()) {}
+    ~LastErrorGuard() { SetLastError(saved); }
+    LastErrorGuard(const LastErrorGuard&) = delete;
+    LastErrorGuard& operator=(const LastErrorGuard&) = delete;
+};
+
 inline std::string Trim(const std::string& s) {
     size_t b = 0;
     while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {

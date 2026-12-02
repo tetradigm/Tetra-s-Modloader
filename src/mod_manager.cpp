@@ -14,6 +14,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 
 namespace tml::mod_manager {
 
@@ -87,15 +88,131 @@ struct ModFileSnapshot {
 
 HMODULE g_selfModule = nullptr;
 HANDLE g_workerThread = nullptr;
+HANDLE g_reloadEvent = nullptr;
 std::atomic<bool> g_stopRequested{false};
 std::atomic<bool> g_reloadRequested{false};
 
+struct NamedDataBlock {
+    uintptr_t addr = 0;
+    size_t size = 0;
+};
+
+struct LivePatchToggle {
+    std::string name;
+    uintptr_t addr = 0;
+    std::vector<uint8_t> origBytes;
+    std::vector<uint8_t> patchedBytes;
+    vm::CompiledExpr enabledIf;
+    std::shared_ptr<mem::SymbolTable> symbols;
+    bool currentlyApplied = false;
+};
+
 LoaderConfig g_loaderCfg;
 vm::VarStore g_vars;
+std::mutex g_dataMutex;
+std::unordered_map<std::string, NamedDataBlock> g_namedDataBlocks; // persistent across reloads
 std::mutex g_runtimeMutex;
 std::vector<TickEntry> g_ticks;
 std::vector<HotkeyEntry> g_hotkeys;
+std::vector<LivePatchToggle> g_livePatchToggles;
+std::vector<std::shared_ptr<vm::HookRuntime>> g_liveToggleHooks;
 std::vector<std::shared_ptr<mem::SymbolTable>> g_symbolTables; // kept alive for hooks/ticks
+
+uintptr_t ResolveSpecialSymbol(const std::string& rawSym) {
+    std::string s = Trim(rawSym);
+    if (s.empty()) return 0;
+    if (s[0] == '@') s = s.substr(1);
+    size_t colon = s.find(':');
+    if (colon == std::string::npos) return 0;
+    std::string prefix = ToLowerAscii(Trim(s.substr(0, colon)));
+    std::string key = Trim(s.substr(colon + 1));
+    if (key.empty()) return 0;
+    std::string lowKey = ToLowerAscii(key);
+
+    if (prefix == "var") {
+        auto* slot = g_vars.GetOrCreateSlot(lowKey);
+        return slot ? reinterpret_cast<uintptr_t>(&slot->primary) : 0;
+    }
+    if (prefix == "var_i64") {
+        auto* slot = g_vars.GetOrCreateSlot(lowKey);
+        return slot ? reinterpret_cast<uintptr_t>(&slot->iVal) : 0;
+    }
+    if (prefix == "var_f32") {
+        auto* slot = g_vars.GetOrCreateSlot(lowKey);
+        return slot ? reinterpret_cast<uintptr_t>(&slot->f32Bits) : 0;
+    }
+    if (prefix == "var_f64") {
+        auto* slot = g_vars.GetOrCreateSlot(lowKey);
+        return slot ? reinterpret_cast<uintptr_t>(&slot->f64Bits) : 0;
+    }
+    if (prefix == "buf") {
+        char* end = nullptr;
+        int64_t id = _strtoi64(key.c_str(), &end, 0);
+        if (end == key.c_str() || *Trim(end).c_str() != '\0') return 0;
+        return vm::GetOrAllocNamedBuf(id);
+    }
+    if (prefix == "data") {
+        std::lock_guard<std::mutex> lock(g_dataMutex);
+        auto it = g_namedDataBlocks.find(lowKey);
+        return (it != g_namedDataBlocks.end()) ? it->second.addr : 0;
+    }
+    return 0;
+}
+
+void EvaluateLiveToggles() {
+    struct PendingWrite {
+        std::string name;
+        uintptr_t addr = 0;
+        std::vector<uint8_t> bytes;
+        bool enabling = false;
+    };
+    std::vector<PendingWrite> writes;
+
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        for (auto& pt : g_livePatchToggles) {
+            vm::ExecEnv env;
+            env.vars = &g_vars;
+            env.symbols = pt.symbols.get();
+            bool wantOn = vm::EvalExpr(pt.enabledIf, env).AsBool();
+            if (wantOn != pt.currentlyApplied) {
+                pt.currentlyApplied = wantOn;
+                PendingWrite pw;
+                pw.name = pt.name;
+                pw.addr = pt.addr;
+                pw.bytes = wantOn ? pt.patchedBytes : pt.origBytes;
+                pw.enabling = wantOn;
+                writes.push_back(std::move(pw));
+            }
+        }
+        for (auto& rt : g_liveToggleHooks) {
+            if (!rt || !rt->active.load(std::memory_order_acquire)) continue;
+            vm::ExecEnv env;
+            env.vars = &g_vars;
+            env.symbols = rt->symbols.get();
+            bool wantOn = vm::EvalExpr(rt->enabledIf, env).AsBool();
+            bool prev = rt->liveEnabled.exchange(wantOn, std::memory_order_acq_rel);
+            if (wantOn != prev) {
+                logger::LogInfo("[Toggle] Hook '%s' %s",
+                                rt->name.c_str(), wantOn ? "ENABLED" : "DISABLED");
+            }
+        }
+    }
+
+    for (const auto& w : writes) {
+        if (!w.bytes.empty()) {
+            if (mem::WritePatchBytesDirect(w.addr, w.bytes.data(), w.bytes.size())) {
+                logger::LogInfo("[Toggle] '%s' at 0x%llX -> %s",
+                                w.name.c_str(),
+                                static_cast<unsigned long long>(w.addr),
+                                w.enabling ? "ENABLED" : "DISABLED");
+            } else {
+                logger::LogError("[Toggle] Failed updating '%s' at 0x%llX",
+                                 w.name.c_str(), static_cast<unsigned long long>(w.addr));
+            }
+        }
+    }
+}
 
 // ============================================================================
 // Key Parsing & INI Helpers
@@ -458,8 +575,8 @@ bool ParseVarValue(const std::string& raw, const mem::SymbolTable& syms, vm::Val
 
 std::unordered_map<std::string, asmjit::VarValue> SnapshotAsmVars() {
     std::unordered_map<std::string, asmjit::VarValue> res;
-    std::lock_guard<std::mutex> lock(g_vars.mutex);
-    for (const auto& [k, v] : g_vars.globals) {
+    auto all = g_vars.SnapshotAll();
+    for (const auto& [k, v] : all) {
         asmjit::VarValue av;
         if (v.kind == vm::Value::Kind::Float) {
             av.isFloat = true;
@@ -532,11 +649,97 @@ bool ExeMatchesList(const std::vector<std::string>& allowed) {
 // ============================================================================
 // Applying Individual Sections
 // ============================================================================
-bool ApplyPatchSection(const ModSection& sec, const mem::SymbolTable& syms, const std::string& fileLabel) {
-    std::string name = Unquote(GetKeyOr(sec, "name", ("Patch@" + std::to_string(sec.lineNum)).c_str()));
+bool ApplyDataSection(const ModSection& sec, mem::SymbolTable& syms, const std::string& fileLabel) {
     bool skip = false;
     std::string err;
     if (!EvalSectionCondition(sec, syms, skip, err)) {
+        logger::LogError("[%s] [Data] Bad condition: %s", fileLabel.c_str(), err.c_str());
+        return false;
+    }
+    if (skip) return true;
+
+    std::string name = Trim(Unquote(GetKeyOr(sec, "name")));
+    if (!name.empty() && name[0] == '@') name = name.substr(1);
+    if (name.empty()) {
+        logger::LogError("[%s] [Data] Missing 'name'", fileLabel.c_str());
+        return false;
+    }
+
+    size_t size = 64;
+    if (const std::string* szStr = FindKey(sec, "size")) {
+        vm::Value sv;
+        if (!ParseVarValue(*szStr, syms, sv, err) || sv.AsInt() <= 0) {
+            logger::LogError("[%s:%s] [Data] Invalid size: %s", fileLabel.c_str(), name.c_str(), err.c_str());
+            return false;
+        }
+        size = static_cast<size_t>(std::min<int64_t>(sv.AsInt(), 16 * 1024 * 1024));
+    }
+
+    std::vector<uint8_t> initBytes;
+    if (const std::string* initStr = FindKey(sec, "init")) {
+        std::vector<mem::AobByte> pat;
+        if (!mem::ParseAobPattern(*initStr, pat)) {
+            logger::LogError("[%s:%s] [Data] Invalid init hex bytes: %s",
+                             fileLabel.c_str(), name.c_str(), initStr->c_str());
+            return false;
+        }
+        initBytes.reserve(pat.size());
+        for (const auto& b : pat) {
+            if (b.mask != 0xFF) {
+                logger::LogError("[%s:%s] [Data] Wildcards not allowed in 'init'", fileLabel.c_str(), name.c_str());
+                return false;
+            }
+            initBytes.push_back(b.value);
+        }
+    }
+
+    std::string lowName = ToLowerAscii(name);
+    uintptr_t blockAddr = 0;
+    size_t blockSize = 0;
+    bool reused = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_dataMutex);
+        auto it = g_namedDataBlocks.find(lowName);
+        if (it != g_namedDataBlocks.end() && it->second.addr != 0 && it->second.size >= size) {
+            blockAddr = it->second.addr;
+            blockSize = it->second.size;
+            reused = true;
+        } else {
+            uint8_t* memPtr = mem::AllocDataNear(mem::GetExeBase(), size);
+            if (!memPtr) {
+                logger::LogError("[%s:%s] [Data] AllocDataNear(%zu) failed",
+                                 fileLabel.c_str(), name.c_str(), size);
+                return false;
+            }
+            std::memset(memPtr, 0, size);
+            blockAddr = reinterpret_cast<uintptr_t>(memPtr);
+            blockSize = size;
+            g_namedDataBlocks[lowName] = NamedDataBlock{blockAddr, blockSize};
+        }
+        if (!initBytes.empty()) {
+            size_t copyLen = std::min(initBytes.size(), blockSize);
+            std::memcpy(reinterpret_cast<void*>(blockAddr), initBytes.data(), copyLen);
+        }
+    }
+
+    syms.symbols["data:" + lowName] = blockAddr;
+    logger::LogInfo("[Data] '@data:%s' -> 0x%llX (%zuB, %s)",
+                    name.c_str(),
+                    static_cast<unsigned long long>(blockAddr),
+                    blockSize,
+                    reused ? "reused" : "new");
+    return true;
+}
+
+bool ApplyPatchSection(
+    const ModSection& sec,
+    const std::shared_ptr<mem::SymbolTable>& syms,
+    const std::string& fileLabel) {
+    std::string name = Unquote(GetKeyOr(sec, "name", ("Patch@" + std::to_string(sec.lineNum)).c_str()));
+    bool skip = false;
+    std::string err;
+    if (!EvalSectionCondition(sec, *syms, skip, err)) {
         logger::LogError("[%s:%s] Bad condition: %s", fileLabel.c_str(), name.c_str(), err.c_str());
         return false;
     }
@@ -551,7 +754,7 @@ bool ApplyPatchSection(const ModSection& sec, const mem::SymbolTable& syms, cons
         return false;
     }
     uintptr_t targetAddr = 0;
-    if (!mem::ResolveAddressExpression(targetStr, syms, targetAddr, err)) {
+    if (!mem::ResolveAddressExpression(targetStr, *syms, targetAddr, err)) {
         logger::LogError("[%s:%s] Target resolve failed: %s", fileLabel.c_str(), name.c_str(), err.c_str());
         return false;
     }
@@ -563,7 +766,7 @@ bool ApplyPatchSection(const ModSection& sec, const mem::SymbolTable& syms, cons
     int64_t off = 0;
     if (const std::string* offStr = FindKey(sec, "offset")) {
         vm::Value ov;
-        if (!ParseVarValue(*offStr, syms, ov, err)) {
+        if (!ParseVarValue(*offStr, *syms, ov, err)) {
             logger::LogError("[%s:%s] Invalid offset: %s", fileLabel.c_str(), name.c_str(), err.c_str());
             return false;
         }
@@ -571,117 +774,164 @@ bool ApplyPatchSection(const ModSection& sec, const mem::SymbolTable& syms, cons
     }
     uintptr_t writeAddr = static_cast<uintptr_t>(static_cast<intptr_t>(targetAddr) + static_cast<intptr_t>(off));
 
+    std::vector<uint8_t> patchedBytes;
+    std::string logDesc;
+
     if (const std::string* bytesStr = FindKey(sec, "bytes")) {
         std::vector<mem::AobByte> pat;
         if (!mem::ParseAobPattern(*bytesStr, pat)) {
             logger::LogError("[%s:%s] Invalid hex bytes: %s", fileLabel.c_str(), name.c_str(), bytesStr->c_str());
             return false;
         }
-        std::vector<uint8_t> raw;
-        raw.reserve(pat.size());
+        patchedBytes.reserve(pat.size());
         for (const auto& b : pat) {
             if (b.mask != 0xFF) {
                 logger::LogError("[%s:%s] Wildcards not allowed in 'bytes'", fileLabel.c_str(), name.c_str());
                 return false;
             }
-            raw.push_back(b.value);
+            patchedBytes.push_back(b.value);
         }
-        if (!mem::ApplyPatchBytes(writeAddr, raw.data(), raw.size(), name)) {
-            logger::LogError("[%s:%s] Failed writing %zu byte(s) at 0x%llX",
-                             fileLabel.c_str(), name.c_str(), raw.size(), static_cast<unsigned long long>(writeAddr));
-            return false;
-        }
-        logger::LogInfo("[Patch] '%s' -> %zu byte(s) at 0x%llX",
-                        name.c_str(), raw.size(), static_cast<unsigned long long>(writeAddr));
-        return true;
-    }
-
-    if (const std::string* nopStr = FindKey(sec, "nop")) {
+        logDesc = std::to_string(patchedBytes.size()) + " byte(s)";
+    } else if (const std::string* nopStr = FindKey(sec, "nop")) {
         vm::Value nv;
-        if (!ParseVarValue(*nopStr, syms, nv, err) || nv.AsInt() <= 0) {
+        if (!ParseVarValue(*nopStr, *syms, nv, err) || nv.AsInt() <= 0) {
             logger::LogError("[%s:%s] Invalid nop count", fileLabel.c_str(), name.c_str());
             return false;
         }
         size_t n = static_cast<size_t>(nv.AsInt());
-        if (!mem::ApplyPatchNops(writeAddr, n, name)) {
-            logger::LogError("[%s:%s] Failed writing %zu NOPs at 0x%llX",
-                             fileLabel.c_str(), name.c_str(), n, static_cast<unsigned long long>(writeAddr));
+        patchedBytes.assign(n, 0x90);
+        logDesc = std::to_string(n) + " NOP(s)";
+    } else {
+        bool foundTyped = false;
+        bool typedErr = false;
+        auto tryTyped = [&](const char* key, size_t sz, auto writer) {
+            if (foundTyped) return;
+            const std::string* vs = FindKey(sec, key);
+            if (!vs) return;
+            foundTyped = true;
+            vm::Value v;
+            if (!ParseVarValue(*vs, *syms, v, err)) {
+                logger::LogError("[%s:%s] Invalid %s expression: %s", fileLabel.c_str(), name.c_str(), key, err.c_str());
+                typedErr = true;
+                return;
+            }
+            patchedBytes.resize(sz);
+            writer(v, patchedBytes.data());
+            logDesc = std::string(key) + "=" + v.AsString();
+        };
+
+        tryTyped("u8", 1, [](const vm::Value& v, uint8_t* b) { b[0] = static_cast<uint8_t>(v.AsUInt()); });
+        tryTyped("i8", 1, [](const vm::Value& v, uint8_t* b) { int8_t x = static_cast<int8_t>(v.AsInt()); std::memcpy(b, &x, 1); });
+        tryTyped("u16", 2, [](const vm::Value& v, uint8_t* b) { uint16_t x = static_cast<uint16_t>(v.AsUInt()); std::memcpy(b, &x, 2); });
+        tryTyped("i16", 2, [](const vm::Value& v, uint8_t* b) { int16_t x = static_cast<int16_t>(v.AsInt()); std::memcpy(b, &x, 2); });
+        tryTyped("u32", 4, [](const vm::Value& v, uint8_t* b) { uint32_t x = static_cast<uint32_t>(v.AsUInt()); std::memcpy(b, &x, 4); });
+        tryTyped("i32", 4, [](const vm::Value& v, uint8_t* b) { int32_t x = static_cast<int32_t>(v.AsInt()); std::memcpy(b, &x, 4); });
+        tryTyped("u64", 8, [](const vm::Value& v, uint8_t* b) { uint64_t x = v.AsUInt(); std::memcpy(b, &x, 8); });
+        tryTyped("i64", 8, [](const vm::Value& v, uint8_t* b) { int64_t x = v.AsInt(); std::memcpy(b, &x, 8); });
+        tryTyped("f32", 4, [](const vm::Value& v, uint8_t* b) { float x = static_cast<float>(v.AsFloat()); std::memcpy(b, &x, 4); });
+        tryTyped("f64", 8, [](const vm::Value& v, uint8_t* b) { double x = v.AsFloat(); std::memcpy(b, &x, 8); });
+        if (typedErr) return true;
+
+        if (!foundTyped) {
+            if (const std::string* asc = FindKey(sec, "ascii")) {
+                std::string txt = Unquote(*asc);
+                size_t pad = txt.size() + 1;
+                if (const std::string* zp = FindKey(sec, "zero_pad")) {
+                    pad = std::max<size_t>(pad, static_cast<size_t>(std::atoi(zp->c_str())));
+                }
+                patchedBytes.assign(pad, 0);
+                std::memcpy(patchedBytes.data(), txt.data(), std::min(txt.size(), pad - 1));
+                logDesc = "ascii " + std::to_string(patchedBytes.size()) + "B";
+            } else if (const std::string* u16 = FindKey(sec, "utf16")) {
+                std::wstring w = Utf8ToWide(Unquote(*u16));
+                size_t byteNeed = (w.size() + 1) * 2;
+                if (const std::string* zp = FindKey(sec, "zero_pad")) {
+                    byteNeed = std::max<size_t>(byteNeed, static_cast<size_t>(std::atoi(zp->c_str())));
+                }
+                patchedBytes.assign(byteNeed, 0);
+                size_t copyBytes = std::min(w.size() * 2, byteNeed >= 2 ? byteNeed - 2 : 0);
+                std::memcpy(patchedBytes.data(), w.data(), copyBytes);
+                logDesc = "utf16 " + std::to_string(patchedBytes.size()) + "B";
+            } else {
+                logger::LogError("[%s:%s] No write directive specified in [Patch]", fileLabel.c_str(), name.c_str());
+                return false;
+            }
+        }
+    }
+
+    const std::string* enIf = FindKey(sec, "enabled_if");
+    if (!enIf || Trim(Unquote(*enIf)).empty()) {
+        if (!mem::ApplyPatchBytes(writeAddr, patchedBytes.data(), patchedBytes.size(), name)) {
+            logger::LogError("[%s:%s] Failed writing %s at 0x%llX",
+                             fileLabel.c_str(), name.c_str(), logDesc.c_str(), static_cast<unsigned long long>(writeAddr));
             return false;
         }
-        logger::LogInfo("[Patch] '%s' -> %zu NOP(s) at 0x%llX",
-                        name.c_str(), n, static_cast<unsigned long long>(writeAddr));
+        logger::LogInfo("[Patch] '%s' (%s) at 0x%llX",
+                        name.c_str(), logDesc.c_str(), static_cast<unsigned long long>(writeAddr));
         return true;
     }
 
-    auto writeTyped = [&](const char* key, size_t sz, auto writer) -> bool {
-        const std::string* vs = FindKey(sec, key);
-        if (!vs) return false;
-        vm::Value v;
-        if (!ParseVarValue(*vs, syms, v, err)) {
-            logger::LogError("[%s:%s] Invalid %s expression: %s", fileLabel.c_str(), name.c_str(), key, err.c_str());
-            return true;
+    vm::CompiledExpr enExpr;
+    if (!vm::CompileExpression(*enIf, enExpr, err)) {
+        logger::LogError("[%s:%s] enabled_if compile error: %s", fileLabel.c_str(), name.c_str(), err.c_str());
+        return false;
+    }
+    vm::BindExpression(enExpr, &g_vars, syms.get());
+
+    std::vector<uint8_t> origBytes(patchedBytes.size());
+    if (!mem::SafeRead(writeAddr, origBytes.data(), origBytes.size())) {
+        logger::LogError("[%s:%s] Failed reading original bytes at 0x%llX",
+                         fileLabel.c_str(), name.c_str(), static_cast<unsigned long long>(writeAddr));
+        return false;
+    }
+
+    vm::ExecEnv env;
+    env.vars = &g_vars;
+    env.symbols = syms.get();
+    bool initOn = vm::EvalExpr(enExpr, env).AsBool();
+
+    if (initOn) {
+        if (!mem::ApplyPatchBytes(writeAddr, patchedBytes.data(), patchedBytes.size(), name)) {
+            logger::LogError("[%s:%s] Failed writing %s at 0x%llX",
+                             fileLabel.c_str(), name.c_str(), logDesc.c_str(), static_cast<unsigned long long>(writeAddr));
+            return false;
         }
-        uint8_t buf[8] = {};
-        writer(v, buf);
-        if (!mem::ApplyPatchBytes(writeAddr, buf, sz, name)) {
-            logger::LogError("[%s:%s] Write failed at 0x%llX",
+    } else {
+        if (!mem::RecordPatchOriginal(writeAddr, patchedBytes.size(), name)) {
+            logger::LogError("[%s:%s] Failed recording original bytes at 0x%llX",
                              fileLabel.c_str(), name.c_str(), static_cast<unsigned long long>(writeAddr));
-            return true;
+            return false;
         }
-        logger::LogInfo("[Patch] '%s' (%s=%s) at 0x%llX",
-                        name.c_str(), key, v.AsString().c_str(), static_cast<unsigned long long>(writeAddr));
-        return true;
-    };
-
-    if (writeTyped("u8", 1, [](const vm::Value& v, uint8_t* b) { b[0] = static_cast<uint8_t>(v.AsUInt()); })) return true;
-    if (writeTyped("i8", 1, [](const vm::Value& v, uint8_t* b) { int8_t x = static_cast<int8_t>(v.AsInt()); std::memcpy(b, &x, 1); })) return true;
-    if (writeTyped("u16", 2, [](const vm::Value& v, uint8_t* b) { uint16_t x = static_cast<uint16_t>(v.AsUInt()); std::memcpy(b, &x, 2); })) return true;
-    if (writeTyped("i16", 2, [](const vm::Value& v, uint8_t* b) { int16_t x = static_cast<int16_t>(v.AsInt()); std::memcpy(b, &x, 2); })) return true;
-    if (writeTyped("u32", 4, [](const vm::Value& v, uint8_t* b) { uint32_t x = static_cast<uint32_t>(v.AsUInt()); std::memcpy(b, &x, 4); })) return true;
-    if (writeTyped("i32", 4, [](const vm::Value& v, uint8_t* b) { int32_t x = static_cast<int32_t>(v.AsInt()); std::memcpy(b, &x, 4); })) return true;
-    if (writeTyped("u64", 8, [](const vm::Value& v, uint8_t* b) { uint64_t x = v.AsUInt(); std::memcpy(b, &x, 8); })) return true;
-    if (writeTyped("i64", 8, [](const vm::Value& v, uint8_t* b) { int64_t x = v.AsInt(); std::memcpy(b, &x, 8); })) return true;
-    if (writeTyped("f32", 4, [](const vm::Value& v, uint8_t* b) { float x = static_cast<float>(v.AsFloat()); std::memcpy(b, &x, 4); })) return true;
-    if (writeTyped("f64", 8, [](const vm::Value& v, uint8_t* b) { double x = v.AsFloat(); std::memcpy(b, &x, 8); })) return true;
-
-    if (const std::string* asc = FindKey(sec, "ascii")) {
-        std::string txt = Unquote(*asc);
-        size_t pad = txt.size() + 1;
-        if (const std::string* zp = FindKey(sec, "zero_pad")) {
-            pad = std::max<size_t>(pad, static_cast<size_t>(std::atoi(zp->c_str())));
-        }
-        std::vector<uint8_t> buf(pad, 0);
-        std::memcpy(buf.data(), txt.data(), std::min(txt.size(), pad - 1));
-        mem::ApplyPatchBytes(writeAddr, buf.data(), buf.size(), name);
-        logger::LogInfo("[Patch] '%s' (ascii %zuB) at 0x%llX",
-                        name.c_str(), buf.size(), static_cast<unsigned long long>(writeAddr));
-        return true;
     }
 
-    if (const std::string* u16 = FindKey(sec, "utf16")) {
-        std::wstring w = Utf8ToWide(Unquote(*u16));
-        size_t byteNeed = (w.size() + 1) * 2;
-        if (const std::string* zp = FindKey(sec, "zero_pad")) {
-            byteNeed = std::max<size_t>(byteNeed, static_cast<size_t>(std::atoi(zp->c_str())));
-        }
-        std::vector<uint8_t> buf(byteNeed, 0);
-        size_t copyBytes = std::min(w.size() * 2, byteNeed >= 2 ? byteNeed - 2 : 0);
-        std::memcpy(buf.data(), w.data(), copyBytes);
-        mem::ApplyPatchBytes(writeAddr, buf.data(), buf.size(), name);
-        logger::LogInfo("[Patch] '%s' (utf16 %zuB) at 0x%llX",
-                        name.c_str(), buf.size(), static_cast<unsigned long long>(writeAddr));
-        return true;
+    LivePatchToggle toggle;
+    toggle.name = name;
+    toggle.addr = writeAddr;
+    toggle.origBytes = std::move(origBytes);
+    toggle.patchedBytes = std::move(patchedBytes);
+    toggle.enabledIf = std::move(enExpr);
+    toggle.symbols = syms;
+    toggle.currentlyApplied = initOn;
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        g_livePatchToggles.push_back(std::move(toggle));
     }
 
-    logger::LogError("[%s:%s] No write directive specified in [Patch]", fileLabel.c_str(), name.c_str());
-    return false;
+    logger::LogInfo("[Patch] '%s' (%s, enabled_if, initial=%s) at 0x%llX",
+                    name.c_str(), logDesc.c_str(),
+                    initOn ? "ON" : "OFF",
+                    static_cast<unsigned long long>(writeAddr));
+    return true;
 }
 
-bool ApplyCodecaveSection(const ModSection& sec, const mem::SymbolTable& syms, const std::string& fileLabel) {
+bool ApplyCodecaveSection(
+    const ModSection& sec,
+    const std::shared_ptr<mem::SymbolTable>& syms,
+    const std::string& fileLabel) {
     std::string name = Unquote(GetKeyOr(sec, "name", ("Codecave@" + std::to_string(sec.lineNum)).c_str()));
     bool skip = false;
     std::string err;
-    if (!EvalSectionCondition(sec, syms, skip, err)) {
+    if (!EvalSectionCondition(sec, *syms, skip, err)) {
         logger::LogError("[%s:%s] Bad condition: %s", fileLabel.c_str(), name.c_str(), err.c_str());
         return false;
     }
@@ -696,13 +946,13 @@ bool ApplyCodecaveSection(const ModSection& sec, const mem::SymbolTable& syms, c
     }
 
     uintptr_t targetAddr = 0;
-    if (!mem::ResolveAddressExpression(targetStr, syms, targetAddr, err)) {
+    if (!mem::ResolveAddressExpression(targetStr, *syms, targetAddr, err)) {
         logger::LogError("[%s:%s] Target resolve failed: %s", fileLabel.c_str(), name.c_str(), err.c_str());
         return false;
     }
     if (const std::string* offStr = FindKey(sec, "offset")) {
         vm::Value ov;
-        if (ParseVarValue(*offStr, syms, ov, err)) {
+        if (ParseVarValue(*offStr, *syms, ov, err)) {
             targetAddr = static_cast<uintptr_t>(static_cast<intptr_t>(targetAddr) + static_cast<intptr_t>(ov.AsInt()));
         }
     }
@@ -732,7 +982,7 @@ bool ApplyCodecaveSection(const ModSection& sec, const mem::SymbolTable& syms, c
         return false;
     }
 
-    // Build optional trampoline if asm references `trampoline` / `orig` / `emit_stolen`
+    // Build optional trampoline if asm references `trampoline` / `orig`
     size_t trampLen = 0;
     uint8_t* trampArea = cave + 768;
     bool hasTramp = mem::BuildRelocatedTrampoline(targetAddr, stolenLen, trampArea, 256, trampLen);
@@ -742,15 +992,15 @@ bool ApplyCodecaveSection(const ModSection& sec, const mem::SymbolTable& syms, c
     actx.caveVa = reinterpret_cast<uintptr_t>(cave);
     actx.resumeVa = targetAddr + stolenLen;
     actx.trampolineVa = hasTramp ? reinterpret_cast<uintptr_t>(trampArea) : 0;
-    if (hasTramp && trampLen >= 5) {
-        // Strip trailing E9 rel32 (5B) or FF 25 ... (14B) when emit_stolen is used
-        size_t tail = (trampLen >= 14 && trampArea[trampLen - 14] == 0xFF && trampArea[trampLen - 13] == 0x25) ? 14 : 5;
-        if (trampLen > tail) {
-            actx.stolenRelocatedBytes.assign(trampArea, trampArea + (trampLen - tail));
-        }
-    }
-    actx.symbols = &syms;
+    actx.stolenSrcVa = targetAddr;
+    actx.stolenLen = stolenLen;
+    actx.symbols = syms.get();
     actx.vars = &varsSnap;
+    actx.resolveVarAddr = [](const std::string& vname) -> uintptr_t {
+        auto* slot = g_vars.GetOrCreateSlot(vname);
+        return slot ? reinterpret_cast<uintptr_t>(&slot->primary) : 0;
+    };
+    actx.resolveSpecialSym = ResolveSpecialSymbol;
     actx.autoAppendJumpResume = true;
 
     std::vector<uint8_t> codeBytes;
@@ -766,16 +1016,97 @@ bool ApplyCodecaveSection(const ModSection& sec, const mem::SymbolTable& syms, c
     std::memcpy(cave, codeBytes.data(), codeBytes.size());
     FlushInstructionCache(GetCurrentProcess(), cave, codeBytes.size());
 
-    if (!mem::PatchJumpToCave(targetAddr, stolenLen, reinterpret_cast<uintptr_t>(cave), name)) {
-        logger::LogError("[%s:%s] Failed patching JMP to codecave", fileLabel.c_str(), name.c_str());
+    uintptr_t caveVa = reinterpret_cast<uintptr_t>(cave);
+    const std::string* enIf = FindKey(sec, "enabled_if");
+    if (!enIf || Trim(Unquote(*enIf)).empty()) {
+        if (!mem::PatchJumpToCave(targetAddr, stolenLen, caveVa, name)) {
+            logger::LogError("[%s:%s] Failed patching JMP to codecave", fileLabel.c_str(), name.c_str());
+            return false;
+        }
+        logger::LogInfo("[Codecave] '%s' at 0x%llX (stolen=%zu, cave=0x%llX, size=%zuB)",
+                        name.c_str(),
+                        static_cast<unsigned long long>(targetAddr),
+                        stolenLen,
+                        static_cast<unsigned long long>(caveVa),
+                        codeBytes.size());
+        return true;
+    }
+
+    vm::CompiledExpr enExpr;
+    if (!vm::CompileExpression(*enIf, enExpr, err)) {
+        logger::LogError("[%s:%s] enabled_if compile error: %s", fileLabel.c_str(), name.c_str(), err.c_str());
         return false;
     }
-    logger::LogInfo("[Codecave] '%s' at 0x%llX (stolen=%zu, cave=0x%llX, size=%zuB)",
+    vm::BindExpression(enExpr, &g_vars, syms.get());
+
+    std::vector<uint8_t> origBytes(stolenLen);
+    if (!mem::SafeRead(targetAddr, origBytes.data(), stolenLen)) {
+        logger::LogError("[%s:%s] Failed reading original bytes at 0x%llX",
+                         fileLabel.c_str(), name.c_str(), static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+
+    std::vector<uint8_t> jumpBytes(stolenLen, 0x90);
+    intptr_t rel = static_cast<intptr_t>(caveVa) - static_cast<intptr_t>(targetAddr + 5);
+    if (rel >= INT32_MIN && rel <= INT32_MAX) {
+        jumpBytes[0] = 0xE9;
+        int32_t r32 = static_cast<int32_t>(rel);
+        std::memcpy(jumpBytes.data() + 1, &r32, 4);
+    } else {
+#ifdef TML_X64
+        if (stolenLen < 14) {
+            logger::LogError("[%s:%s] Far codecave JMP requires stolen >= 14 bytes", fileLabel.c_str(), name.c_str());
+            return false;
+        }
+        jumpBytes[0] = 0xFF;
+        jumpBytes[1] = 0x25;
+        uint32_t zero = 0;
+        uint64_t dst = static_cast<uint64_t>(caveVa);
+        std::memcpy(jumpBytes.data() + 2, &zero, 4);
+        std::memcpy(jumpBytes.data() + 6, &dst, 8);
+#else
+        logger::LogError("[%s:%s] Codecave JMP out of range", fileLabel.c_str(), name.c_str());
+        return false;
+#endif
+    }
+
+    vm::ExecEnv env;
+    env.vars = &g_vars;
+    env.symbols = syms.get();
+    bool initOn = vm::EvalExpr(enExpr, env).AsBool();
+
+    if (initOn) {
+        if (!mem::ApplyPatchBytes(targetAddr, jumpBytes.data(), jumpBytes.size(), name)) {
+            logger::LogError("[%s:%s] Failed patching JMP to codecave", fileLabel.c_str(), name.c_str());
+            return false;
+        }
+    } else {
+        if (!mem::RecordPatchOriginal(targetAddr, stolenLen, name)) {
+            logger::LogError("[%s:%s] Failed recording codecave original bytes", fileLabel.c_str(), name.c_str());
+            return false;
+        }
+    }
+
+    LivePatchToggle toggle;
+    toggle.name = name;
+    toggle.addr = targetAddr;
+    toggle.origBytes = std::move(origBytes);
+    toggle.patchedBytes = std::move(jumpBytes);
+    toggle.enabledIf = std::move(enExpr);
+    toggle.symbols = syms;
+    toggle.currentlyApplied = initOn;
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        g_livePatchToggles.push_back(std::move(toggle));
+    }
+
+    logger::LogInfo("[Codecave] '%s' at 0x%llX (stolen=%zu, cave=0x%llX, size=%zuB, enabled_if, initial=%s)",
                     name.c_str(),
                     static_cast<unsigned long long>(targetAddr),
                     stolenLen,
-                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cave)),
-                    codeBytes.size());
+                    static_cast<unsigned long long>(caveVa),
+                    codeBytes.size(),
+                    initOn ? "ON" : "OFF");
     return true;
 }
 
@@ -822,11 +1153,39 @@ bool ApplyHookOrTraceSection(
         rt->stackBytes = static_cast<int32_t>(std::atoi(sb->c_str()));
     }
     rt->vars = &g_vars;
-    rt->symbols = syms.get();
+    rt->symbols = syms;
+
+    if (const std::string* flt = FindKey(sec, "filter")) {
+        if (!Trim(Unquote(*flt)).empty()) {
+            if (!vm::CompileExpression(*flt, rt->filterExpr, err)) {
+                logger::LogError("[%s:%s] Filter compile error: %s", fileLabel.c_str(), name.c_str(), err.c_str());
+                return false;
+            }
+            vm::BindExpression(rt->filterExpr, &g_vars, syms.get());
+        }
+    }
+
+    bool hasEnabledIf = false;
+    if (const std::string* enIf = FindKey(sec, "enabled_if")) {
+        if (!Trim(Unquote(*enIf)).empty()) {
+            if (!vm::CompileExpression(*enIf, rt->enabledIf, err)) {
+                logger::LogError("[%s:%s] enabled_if compile error: %s", fileLabel.c_str(), name.c_str(), err.c_str());
+                return false;
+            }
+            vm::BindExpression(rt->enabledIf, &g_vars, syms.get());
+            vm::ExecEnv env;
+            env.vars = &g_vars;
+            env.symbols = syms.get();
+            bool initOn = vm::EvalExpr(rt->enabledIf, env).AsBool();
+            rt->liveEnabled.store(initOn, std::memory_order_release);
+            hasEnabledIf = true;
+        }
+    }
 
     if (isTrace) {
         rt->isTraceOnly = true;
         rt->traceMessageTemplate = Unquote(GetKeyOr(sec, "message", "hit at {hookSiteVa:x} arg1={arg1:x} arg2={arg2:x}"));
+        rt->traceCompiledMsg = vm::CompileTemplate(rt->traceMessageTemplate, &g_vars, syms.get());
         if (const std::string* mh = FindKey(sec, "max_hits")) {
             rt->traceMaxHits = static_cast<uint32_t>(std::strtoul(mh->c_str(), nullptr, 0));
         }
@@ -841,6 +1200,7 @@ bool ApplyHookOrTraceSection(
                 logger::LogError("[%s:%s] Trace condition compile error: %s", fileLabel.c_str(), name.c_str(), err.c_str());
                 return false;
             }
+            vm::BindExpression(rt->traceCondition, &g_vars, syms.get());
         }
     } else {
         std::string enterSrc = GetKeyOr(sec, "on_enter");
@@ -855,6 +1215,8 @@ bool ApplyHookOrTraceSection(
             logger::LogError("[%s:%s] on_leave compile error: %s", fileLabel.c_str(), name.c_str(), err.c_str());
             return false;
         }
+        vm::BindHookPrograms(rt->onEnter, rt->onLeave, &g_vars, syms.get());
+        rt->sharedLocalCount = std::max(rt->onEnter.localCount, rt->onLeave.localCount);
     }
 
     if (!vm::InstallHookRuntime(rt, err)) {
@@ -862,12 +1224,18 @@ bool ApplyHookOrTraceSection(
         return false;
     }
 
-    logger::LogInfo("[%s] '%s' installed at 0x%llX (call_site=%d, stolen=%zu)",
+    if (hasEnabledIf) {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        g_liveToggleHooks.push_back(rt);
+    }
+
+    logger::LogInfo("[%s] '%s' installed at 0x%llX (call_site=%d, stolen=%zu, native_filter=%d)",
                     isTrace ? "Trace" : "Hook",
                     name.c_str(),
                     static_cast<unsigned long long>(targetAddr),
                     rt->isCallSite ? 1 : 0,
-                    rt->stolenLen);
+                    rt->stolenLen,
+                    rt->hasNativeFilter ? 1 : 0);
     return true;
 }
 
@@ -956,22 +1324,36 @@ void WaitForAnchorIfNeeded(const ModSection& modSec, const mem::SymbolTable& sym
     }
 }
 
+bool DirContainsAnyFile(const std::wstring& dir) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return false;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        if (entry.is_regular_file(ec)) return true;
+    }
+    return false;
+}
+
 void ApplyAllMods(bool isReload) {
     mem::Init();
+    mem::SetSpecialSymbolResolver(ResolveSpecialSymbol);
 
     if (isReload) {
         logger::LogInfo("Hot-reloading mods...");
         vm::DeactivateAllHooks();
         mem::RevertAllPatches();
+        vm::TryReclaimRetiredHooks(50);
     }
 
     {
         std::lock_guard<std::mutex> lock(g_runtimeMutex);
         g_ticks.clear();
         g_hotkeys.clear();
+        g_livePatchToggles.clear();
+        g_liveToggleHooks.clear();
         g_symbolTables.clear();
     }
-    g_vars.Clear();
 
     LoaderConfig cfg = LoadGlobalIni();
     g_loaderCfg = cfg;
@@ -985,6 +1367,7 @@ void ApplyAllMods(bool isReload) {
     }
 
     if (!cfg.enabled) {
+        g_vars.Clear();
         logger::LogInfo("ModLoader disabled in modloader.ini (Enabled=0).");
         file_redirect::Configure({}, false, "*");
         window_helper::Configure({});
@@ -992,6 +1375,7 @@ void ApplyAllMods(bool isReload) {
     }
 
     if (!ExeMatchesList(cfg.targetExes)) {
+        g_vars.Clear();
         logger::LogInfo("Skipping mod loading: current EXE '%s' does not match TargetExe filter.",
                         WideToUtf8(logger::GetExeName()).c_str());
         file_redirect::Configure({}, false, "*");
@@ -1021,7 +1405,7 @@ void ApplyAllMods(bool isReload) {
     std::vector<file_redirect::RedirectRule> redirectRules;
     if (cfg.looseFileOverride) {
         std::wstring looseDir = ResolveRelPath(cfg.looseFilesDir);
-        if (fs::exists(looseDir, ec) && fs::is_directory(looseDir, ec)) {
+        if (DirContainsAnyFile(looseDir)) {
             file_redirect::RedirectRule globalLoose;
             globalLoose.name = "GlobalLooseFiles";
             globalLoose.looseDir = looseDir;
@@ -1032,8 +1416,10 @@ void ApplyAllMods(bool isReload) {
     window_helper::WindowConfig winCfg{};
     size_t loadedMods = 0;
     std::vector<std::string> loadedModNames;
+    std::unordered_set<std::string> seenVars;
     ui::ClearUiState();
     ui::SetVarStore(&g_vars);
+    mem::BeginPatchBatch();
 
     for (const auto& filePath : modFiles) {
         std::string fileLabel = BaseNameUtf8(WideToUtf8(filePath));
@@ -1106,6 +1492,7 @@ void ApplyAllMods(bool isReload) {
                             val = savedVal;
                         }
                         g_vars.Set(vname, val);
+                        seenVars.insert(ToLowerAscii(vname));
                         ui::RegisterVarOrigin(vname, fileLabel);
                     }
                 }
@@ -1122,10 +1509,12 @@ void ApplyAllMods(bool isReload) {
                         logger::LogDebug("[%s] @%s = 0x%llX", fileLabel.c_str(), sname.c_str(), static_cast<unsigned long long>(addr));
                     }
                 }
+            } else if (sec.type == "data") {
+                ApplyDataSection(sec, *syms, fileLabel);
             } else if (sec.type == "patch") {
-                ApplyPatchSection(sec, *syms, fileLabel);
+                ApplyPatchSection(sec, syms, fileLabel);
             } else if (sec.type == "codecave" || sec.type == "asm") {
-                ApplyCodecaveSection(sec, *syms, fileLabel);
+                ApplyCodecaveSection(sec, syms, fileLabel);
             } else if (sec.type == "hook") {
                 ApplyHookOrTraceSection(sec, syms, fileLabel, false);
             } else if (sec.type == "trace") {
@@ -1146,6 +1535,7 @@ void ApplyAllMods(bool isReload) {
                 std::string codeSrc = GetKeyOr(sec, "code");
                 if (!codeSrc.empty() && vm::CompileProgram(codeSrc, te.code, err)) {
                     te.symbols = *syms;
+                    vm::BindProgram(te.code, &g_vars, &te.symbols);
                     std::lock_guard<std::mutex> lock(g_runtimeMutex);
                     g_ticks.push_back(std::move(te));
                 } else {
@@ -1174,6 +1564,7 @@ void ApplyAllMods(bool isReload) {
                 }
                 if (hk.key.vk != 0) {
                     hk.symbols = *syms;
+                    vm::BindProgram(hk.onPress, &g_vars, &hk.symbols);
                     std::lock_guard<std::mutex> lock(g_runtimeMutex);
                     g_hotkeys.push_back(std::move(hk));
                 } else {
@@ -1277,6 +1668,19 @@ void ApplyAllMods(bool isReload) {
         }
     }
 
+    mem::CommitPatchBatch();
+
+    {
+        std::lock_guard<std::mutex> vlock(g_vars.mutex);
+        for (auto it = g_vars.globals.begin(); it != g_vars.globals.end();) {
+            if (seenVars.find(it->first) == seenVars.end()) {
+                it = g_vars.globals.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     ui::SetLoadedModsList(loadedModNames);
     file_redirect::Configure(redirectRules, cfg.traceFileOpens, cfg.traceFileFilter);
     window_helper::Configure(winCfg);
@@ -1312,6 +1716,8 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
     uint64_t lastWatchCheckMs = GetTickCount64();
     uint64_t lastWinCheckMs = 0;
     uint64_t lastUiFreezeMs = 0;
+    uint64_t lastReclaimMs = 0;
+    uint64_t lastVarEpoch = g_vars.GetChangeEpoch();
 
     while (!g_stopRequested.load(std::memory_order_acquire)) {
         uint64_t now = GetTickCount64();
@@ -1347,11 +1753,12 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
             ApplyAllMods(true);
             lastSnaps = CollectModFileSnapshots(g_loaderCfg);
             pendingChange = false;
+            lastVarEpoch = g_vars.GetChangeEpoch();
         }
 
         // 4. User-defined [Hotkey]s & [Tick]s
+        bool varTouchedByWorker = false;
         {
-            std::vector<TickEntry*> ticksDue;
             std::lock_guard<std::mutex> lock(g_runtimeMutex);
             for (auto& hk : g_hotkeys) {
                 if (PollKeyEdge(hk.key, g_loaderCfg.requireWindowFocus)) {
@@ -1360,6 +1767,7 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
                         g_vars.Get(hk.toggleVar, cur);
                         int64_t next = cur.AsBool() ? 0 : 1;
                         g_vars.Set(hk.toggleVar, vm::Value::MakeInt(next));
+                        varTouchedByWorker = true;
                         logger::LogInfo("[Hotkey] '%s' -> $%s = %lld",
                                         hk.name.c_str(), hk.toggleVar.c_str(), static_cast<long long>(next));
                     }
@@ -1368,6 +1776,7 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
                         env.vars = &g_vars;
                         env.symbols = &hk.symbols;
                         vm::ExecProgram(hk.onPress, env);
+                        varTouchedByWorker = true;
                     }
                     if (hk.beep) {
                         Beep(880, 70);
@@ -1385,6 +1794,12 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
             }
         }
 
+        uint64_t curVarEpoch = g_vars.GetChangeEpoch();
+        if (varTouchedByWorker || curVarEpoch != lastVarEpoch) {
+            lastVarEpoch = curVarEpoch;
+            EvaluateLiveToggles();
+        }
+
         // 5. UI memory freezes & window helper tick
         if (now - lastUiFreezeMs >= 50) {
             lastUiFreezeMs = now;
@@ -1394,8 +1809,16 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
             lastWinCheckMs = now;
             window_helper::Tick();
         }
+        if (now - lastReclaimMs >= 250) {
+            lastReclaimMs = now;
+            vm::TryReclaimRetiredHooks(0);
+        }
 
-        Sleep(25);
+        if (g_reloadEvent) {
+            WaitForSingleObject(g_reloadEvent, 25);
+        } else {
+            Sleep(25);
+        }
     }
 
     return 0;
@@ -1406,25 +1829,45 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
 void StartWorker(HMODULE selfModule) {
     g_selfModule = selfModule;
     g_stopRequested.store(false, std::memory_order_release);
+    if (!g_reloadEvent) {
+        g_reloadEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
     g_workerThread = CreateThread(nullptr, 0, ModWorkerProc, selfModule, 0, nullptr);
 }
 
 void ShutdownWorker() {
     g_stopRequested.store(true, std::memory_order_release);
+    if (g_reloadEvent) {
+        SetEvent(g_reloadEvent);
+    }
     if (g_workerThread) {
         WaitForSingleObject(g_workerThread, 1500);
         CloseHandle(g_workerThread);
         g_workerThread = nullptr;
     }
+    if (g_reloadEvent) {
+        CloseHandle(g_reloadEvent);
+        g_reloadEvent = nullptr;
+    }
     gui::Shutdown();
     file_redirect::Shutdown();
     vm::DeactivateAllHooks();
     mem::RevertAllPatches();
+    vm::ShutdownHookSystem();
     logger::Shutdown();
 }
 
 void RequestReload() {
     g_reloadRequested.store(true, std::memory_order_release);
+    if (g_reloadEvent) {
+        SetEvent(g_reloadEvent);
+    }
+}
+
+void NotifyVarsChanged() {
+    if (g_reloadEvent) {
+        SetEvent(g_reloadEvent);
+    }
 }
 
 } // namespace tml::mod_manager

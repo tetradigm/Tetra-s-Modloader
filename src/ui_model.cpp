@@ -582,6 +582,7 @@ bool ReadBindingValue(const UiBinding& b, vm::Value& out) {
 void WriteBindingValue(UiWidget& w, const vm::Value& val) {
     if (w.binding.kind == UiBinding::Kind::Var && g_vars) {
         g_vars->Set(w.binding.varName, val);
+        mod_manager::NotifyVarsChanged();
         std::string origin = w.modFileLabel;
         if (origin.empty()) {
             auto it = g_varOrigins.find(w.binding.varName);
@@ -892,11 +893,7 @@ void RenderModGui(const char* backendName, bool isPopupWindow, bool* outPopupTop
                     uikit::SeparatorText("Mod Variables ($Vars)");
                     uikit::BeginChild("VarsScroll", 0.0f, 0.0f, true);
                     if (g_vars) {
-                        std::vector<std::pair<std::string, vm::Value>> sorted;
-                        {
-                            std::lock_guard<std::mutex> vlock(g_vars->mutex);
-                            for (const auto& kv : g_vars->globals) sorted.push_back(kv);
-                        }
+                        std::vector<std::pair<std::string, vm::Value>> sorted = g_vars->SnapshotAll();
                         std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
                         int idx = 0;
@@ -910,6 +907,7 @@ void RenderModGui(const char* backendName, bool isPopupWindow, bool* outPopupTop
                                 if (uikit::InputFloat(label.c_str(), &fv, 0.1f, "%.3f")) {
                                     vm::Value nv = vm::Value::MakeFloat(fv);
                                     g_vars->Set(name, nv);
+                                    mod_manager::NotifyVarsChanged();
                                     SaveUserVarOverride(origin, name, nv);
                                 }
                             } else if (val.kind == vm::Value::Kind::Str) {
@@ -919,6 +917,7 @@ void RenderModGui(const char* backendName, bool isPopupWindow, bool* outPopupTop
                                 if (uikit::InputText(label.c_str(), buf, sizeof(buf), true)) {
                                     vm::Value nv = vm::Value::MakeStr(buf);
                                     g_vars->Set(name, nv);
+                                    mod_manager::NotifyVarsChanged();
                                     SaveUserVarOverride(origin, name, nv);
                                 }
                             } else {
@@ -927,6 +926,7 @@ void RenderModGui(const char* backendName, bool isPopupWindow, bool* outPopupTop
                                 if (uikit::InputInt(label.c_str(), &iv, 1)) {
                                     vm::Value nv = vm::Value::MakeInt(iv);
                                     g_vars->Set(name, nv);
+                                    mod_manager::NotifyVarsChanged();
                                     SaveUserVarOverride(origin, name, nv);
                                 }
                             }

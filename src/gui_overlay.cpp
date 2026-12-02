@@ -718,7 +718,7 @@ bool TryInstallOpenGlHook() {
     size_t stolen = 0;
     if (!mem::ComputeStolenLength(targetAddr, 5, stolen)) return false;
 
-    uint8_t* cave = mem::AllocCaveNear(targetAddr, 128);
+    uint8_t* cave = mem::AllocPersistentCaveNear(targetAddr, 128);
     if (!cave) return false;
 
     mem::EmitJmpAbs(cave, reinterpret_cast<uintptr_t>(&hkWglSwapBuffers));

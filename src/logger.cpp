@@ -66,6 +66,7 @@ void ResolvePaths(HMODULE selfModule) {
 }
 
 void WriteLineLocked(const char* prefix, const char* msg) {
+    LastErrorGuard lastErrGuard;
     SYSTEMTIME st{};
     GetLocalTime(&st);
     char header[96];

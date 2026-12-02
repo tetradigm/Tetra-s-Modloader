@@ -1,14 +1,17 @@
 #include "memory.h"
 #include "logger.h"
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
+#include <tlhelp32.h>
 
 namespace tml::mem {
 
 namespace {
 
 std::mutex g_memMutex;
+std::mutex g_quiesceMutex;
 uintptr_t g_exeBase = 0;
 std::vector<PatchRecord> g_patchLedger;
 
@@ -16,8 +19,26 @@ struct CaveSlab {
     uint8_t* base = nullptr;
     size_t used = 0;
     size_t cap = 0;
+    uint64_t generation = 0; // 0 = persistent, >0 = mod generation
+    bool inPool = false;
 };
 std::vector<CaveSlab> g_caveSlabs;
+uint64_t g_currentCaveGen = 1;
+
+struct DataSlab {
+    uint8_t* base = nullptr;
+    size_t used = 0;
+    size_t cap = 0;
+};
+std::vector<DataSlab> g_dataSlabs;
+std::function<uintptr_t(const std::string&)> g_specialSymResolver;
+
+struct PendingPatchOp {
+    PatchRecord rec;
+    std::vector<uint8_t> newBytes;
+};
+bool g_patchBatchActive = false;
+std::vector<PendingPatchOp> g_pendingBatch;
 
 bool IsReadableProtect(DWORD prot) {
     DWORD p = prot & 0xFF;
@@ -97,6 +118,7 @@ uintptr_t RebaseVa(uintptr_t canonicalVa, uintptr_t canonicalBase) {
 
 bool IsReadable(uintptr_t addr, size_t len) {
     if (addr == 0 || len == 0) return false;
+    LastErrorGuard lastErrGuard;
     uintptr_t cur = addr;
     uintptr_t end = addr + len;
     if (end < addr) return false;
@@ -116,6 +138,7 @@ bool IsReadable(uintptr_t addr, size_t len) {
 }
 
 bool SafeRead(uintptr_t addr, void* outBuf, size_t len) {
+    LastErrorGuard lastErrGuard;
     if (!outBuf || len == 0 || !IsReadable(addr, len)) return false;
     std::memcpy(outBuf, reinterpret_cast<const void*>(addr), len);
     return true;
@@ -123,6 +146,7 @@ bool SafeRead(uintptr_t addr, void* outBuf, size_t len) {
 
 bool SafeWrite(uintptr_t addr, const void* data, size_t len) {
     if (addr == 0 || !data || len == 0) return false;
+    LastErrorGuard lastErrGuard;
     DWORD oldProt = 0;
     if (!VirtualProtect(reinterpret_cast<LPVOID>(addr), len, PAGE_EXECUTE_READWRITE, &oldProt)) {
         return false;
@@ -132,6 +156,52 @@ bool SafeWrite(uintptr_t addr, const void* data, size_t len) {
     VirtualProtect(reinterpret_cast<LPVOID>(addr), len, oldProt, &unused);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), len);
     return true;
+}
+
+namespace {
+
+bool SehCopyRead(uintptr_t addr, void* dst, size_t len) {
+    if (addr < 0x10000 || !dst || len == 0) return false;
+    __try {
+        switch (len) {
+            case 1: *static_cast<uint8_t*>(dst) = *reinterpret_cast<const uint8_t*>(addr); break;
+            case 2: *static_cast<uint16_t*>(dst) = *reinterpret_cast<const uint16_t*>(addr); break;
+            case 4: *static_cast<uint32_t*>(dst) = *reinterpret_cast<const uint32_t*>(addr); break;
+            case 8: *static_cast<uint64_t*>(dst) = *reinterpret_cast<const uint64_t*>(addr); break;
+            default: std::memcpy(dst, reinterpret_cast<const void*>(addr), len); break;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SehCopyWrite(uintptr_t addr, const void* src, size_t len) {
+    if (addr < 0x10000 || !src || len == 0) return false;
+    __try {
+        switch (len) {
+            case 1: *reinterpret_cast<uint8_t*>(addr) = *static_cast<const uint8_t*>(src); break;
+            case 2: *reinterpret_cast<uint16_t*>(addr) = *static_cast<const uint16_t*>(src); break;
+            case 4: *reinterpret_cast<uint32_t*>(addr) = *static_cast<const uint32_t*>(src); break;
+            case 8: *reinterpret_cast<uint64_t*>(addr) = *static_cast<const uint64_t*>(src); break;
+            default: std::memcpy(reinterpret_cast<void*>(addr), src, len); break;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+} // namespace
+
+bool FastRead(uintptr_t addr, void* outBuf, size_t len) {
+    return SehCopyRead(addr, outBuf, len);
+}
+
+bool FastWrite(uintptr_t addr, const void* data, size_t len) {
+    if (addr < 0x10000 || !data || len == 0) return false;
+    if (SehCopyWrite(addr, data, len)) return true;
+    return SafeWrite(addr, data, len);
 }
 
 bool ParseAobPattern(const std::string& patternStr, std::vector<AobByte>& outPattern) {
@@ -658,22 +728,9 @@ bool ComputeStolenLength(uintptr_t addr, size_t minBytes, size_t& outStolenLen) 
     return true;
 }
 
-uint8_t* AllocCaveNear(uintptr_t target, size_t size) {
-    std::lock_guard<std::mutex> lock(g_memMutex);
-    size_t aligned = (size + 15) & ~size_t(15);
-    if (aligned == 0) aligned = 16;
+namespace {
 
-    for (auto& slab : g_caveSlabs) {
-        if (slab.used + aligned <= slab.cap) {
-            uintptr_t cand = reinterpret_cast<uintptr_t>(slab.base + slab.used);
-            if (WithinRel32(target, cand) && WithinRel32(cand + aligned, target)) {
-                uint8_t* ptr = slab.base + slab.used;
-                slab.used += aligned;
-                return ptr;
-            }
-        }
-    }
-
+uint8_t* AllocNewSlabNearLocked(uintptr_t target, size_t aligned, uint64_t generation) {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
@@ -700,7 +757,7 @@ uint8_t* AllocCaveNear(uintptr_t target, size_t size) {
                 void* p = VirtualAlloc(reinterpret_cast<LPVOID>(allocAddr), gran,
                                        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
                 if (p) {
-                    CaveSlab slab{static_cast<uint8_t*>(p), aligned, gran};
+                    CaveSlab slab{static_cast<uint8_t*>(p), aligned, gran, generation, false};
                     g_caveSlabs.push_back(slab);
                     return slab.base;
                 }
@@ -708,6 +765,297 @@ uint8_t* AllocCaveNear(uintptr_t target, size_t size) {
         }
     }
     return nullptr;
+}
+
+struct PatchWriteOp {
+    uintptr_t addr = 0;
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+};
+
+bool ExecuteQuiesced(
+    const AddressRange* forbiddenRanges,
+    size_t rangeCount,
+    const PatchWriteOp* ops,
+    size_t opCount,
+    int maxAttempts) {
+    std::lock_guard<std::mutex> qlock(g_quiesceMutex);
+    LastErrorGuard lastErrGuard;
+    const DWORD selfPid = GetCurrentProcessId();
+    const DWORD selfTid = GetCurrentThreadId();
+    const HANDLE hProc = GetCurrentProcess();
+
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        DWORD tids[512];
+        size_t tidCount = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID) &&
+                        te.th32OwnerProcessID == selfPid &&
+                        te.th32ThreadID != selfTid &&
+                        tidCount < 512) {
+                        tids[tidCount++] = te.th32ThreadID;
+                    }
+                    te.dwSize = sizeof(te);
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+        }
+
+        HANDLE suspended[512];
+        size_t suspCount = 0;
+        for (size_t i = 0; i < tidCount; ++i) {
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tids[i]);
+            if (h) {
+                if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+                    suspended[suspCount++] = h;
+                } else {
+                    CloseHandle(h);
+                }
+            }
+        }
+
+        bool conflict = false;
+        if (rangeCount > 0 && forbiddenRanges) {
+            for (size_t i = 0; i < suspCount; ++i) {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(suspended[i], &ctx)) {
+#ifdef TML_X64
+                    uintptr_t ip = static_cast<uintptr_t>(ctx.Rip);
+#else
+                    uintptr_t ip = static_cast<uintptr_t>(ctx.Eip);
+#endif
+                    for (size_t r = 0; r < rangeCount; ++r) {
+                        if (ip >= forbiddenRanges[r].start && ip < forbiddenRanges[r].end) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (conflict) break;
+                }
+            }
+        }
+
+        if (!conflict) {
+            for (size_t i = 0; i < opCount; ++i) {
+                const PatchWriteOp& op = ops[i];
+                if (op.addr == 0 || !op.data || op.len == 0) continue;
+                DWORD oldProt = 0;
+                if (VirtualProtect(reinterpret_cast<LPVOID>(op.addr), op.len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                    std::memcpy(reinterpret_cast<void*>(op.addr), op.data, op.len);
+                    DWORD unused = 0;
+                    VirtualProtect(reinterpret_cast<LPVOID>(op.addr), op.len, oldProt, &unused);
+                    FlushInstructionCache(hProc, reinterpret_cast<LPCVOID>(op.addr), op.len);
+                }
+            }
+            for (size_t i = 0; i < suspCount; ++i) {
+                ResumeThread(suspended[i]);
+                CloseHandle(suspended[i]);
+            }
+            return true;
+        }
+
+        for (size_t i = 0; i < suspCount; ++i) {
+            ResumeThread(suspended[i]);
+            CloseHandle(suspended[i]);
+        }
+        if (attempt + 1 < maxAttempts) {
+            if (attempt < 8) SwitchToThread();
+            else Sleep(1);
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+uint8_t* AllocCaveNear(uintptr_t target, size_t size) {
+    LastErrorGuard lastErrGuard;
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    size_t aligned = (size + 15) & ~size_t(15);
+    if (aligned == 0) aligned = 16;
+
+    for (auto& slab : g_caveSlabs) {
+        if (!slab.inPool && slab.generation == g_currentCaveGen && slab.used + aligned <= slab.cap) {
+            uintptr_t cand = reinterpret_cast<uintptr_t>(slab.base + slab.used);
+            if (WithinRel32(target, cand) && WithinRel32(cand + aligned, target)) {
+                uint8_t* ptr = slab.base + slab.used;
+                slab.used += aligned;
+                return ptr;
+            }
+        }
+    }
+
+    for (auto& slab : g_caveSlabs) {
+        if (slab.inPool && aligned <= slab.cap) {
+            uintptr_t cand = reinterpret_cast<uintptr_t>(slab.base);
+            if (WithinRel32(target, cand) && WithinRel32(cand + aligned, target)) {
+                slab.inPool = false;
+                slab.generation = g_currentCaveGen;
+                slab.used = aligned;
+                return slab.base;
+            }
+        }
+    }
+
+    return AllocNewSlabNearLocked(target, aligned, g_currentCaveGen);
+}
+
+uint8_t* AllocPersistentCaveNear(uintptr_t target, size_t size) {
+    LastErrorGuard lastErrGuard;
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    size_t aligned = (size + 15) & ~size_t(15);
+    if (aligned == 0) aligned = 16;
+
+    for (auto& slab : g_caveSlabs) {
+        if (!slab.inPool && slab.generation == 0 && slab.used + aligned <= slab.cap) {
+            uintptr_t cand = reinterpret_cast<uintptr_t>(slab.base + slab.used);
+            if (WithinRel32(target, cand) && WithinRel32(cand + aligned, target)) {
+                uint8_t* ptr = slab.base + slab.used;
+                slab.used += aligned;
+                return ptr;
+            }
+        }
+    }
+
+    return AllocNewSlabNearLocked(target, aligned, 0);
+}
+
+uint8_t* AllocDataNear(uintptr_t target, size_t size) {
+    LastErrorGuard lastErrGuard;
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    size_t aligned = (size + 15) & ~size_t(15);
+    if (aligned == 0) aligned = 16;
+
+    for (auto& slab : g_dataSlabs) {
+        if (slab.used + aligned <= slab.cap) {
+            uintptr_t cand = reinterpret_cast<uintptr_t>(slab.base + slab.used);
+            if (target == 0 || (WithinRel32(target, cand) && WithinRel32(cand + aligned, target))) {
+                uint8_t* ptr = slab.base + slab.used;
+                slab.used += aligned;
+                return ptr;
+            }
+        }
+    }
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    size_t allocSz = std::max<size_t>(gran, (aligned + gran - 1) & ~(gran - 1));
+
+    if (target != 0 && allocSz == gran) {
+        uintptr_t minAddr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+        uintptr_t maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+        const uintptr_t maxSpan = 0x70000000ULL;
+        uintptr_t searchLow = (target > maxSpan) ? (target - maxSpan) : minAddr;
+        if (searchLow < minAddr) searchLow = minAddr;
+        uintptr_t searchHigh = (target + maxSpan < maxAddr) ? (target + maxSpan) : maxAddr;
+        uintptr_t base = target & ~(gran - 1);
+
+        for (uintptr_t offset = gran; offset < maxSpan; offset += gran) {
+            for (int dir = 0; dir < 2; ++dir) {
+                uintptr_t tryAddr = (dir == 0) ? (base + offset) : ((base > offset) ? (base - offset) : 0);
+                if (tryAddr < searchLow || tryAddr >= searchHigh) continue;
+
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<LPCVOID>(tryAddr), &mbi, sizeof(mbi)) == 0) continue;
+                uintptr_t regStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                uintptr_t regEnd = regStart + mbi.RegionSize;
+                uintptr_t allocAddr = (tryAddr + gran - 1) & ~(gran - 1);
+                if (mbi.State == MEM_FREE && allocAddr >= regStart && allocAddr + gran <= regEnd) {
+                    void* p = VirtualAlloc(reinterpret_cast<LPVOID>(allocAddr), gran,
+                                           MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (p) {
+                        DataSlab slab{static_cast<uint8_t*>(p), aligned, gran};
+                        g_dataSlabs.push_back(slab);
+                        return slab.base;
+                    }
+                }
+            }
+        }
+    }
+
+    void* p = VirtualAlloc(nullptr, allocSz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!p) return nullptr;
+    DataSlab slab{static_cast<uint8_t*>(p), aligned, allocSz};
+    g_dataSlabs.push_back(slab);
+    return slab.base;
+}
+
+uint64_t GetCurrentCaveGeneration() {
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    return g_currentCaveGen;
+}
+
+uint64_t AdvanceCaveGeneration() {
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    return ++g_currentCaveGen;
+}
+
+std::vector<AddressRange> GetCaveRangesForGeneration(uint64_t gen) {
+    std::vector<AddressRange> ranges;
+    if (gen == 0) return ranges;
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    for (const auto& slab : g_caveSlabs) {
+        if (!slab.inPool && slab.generation == gen && slab.base) {
+            uintptr_t start = reinterpret_cast<uintptr_t>(slab.base);
+            ranges.push_back(AddressRange{start, start + slab.cap});
+        }
+    }
+    return ranges;
+}
+
+void ReclaimCaveGeneration(uint64_t gen) {
+    if (gen == 0) return;
+    LastErrorGuard lastErrGuard;
+    std::vector<uint8_t*> toFree;
+    {
+        std::lock_guard<std::mutex> lock(g_memMutex);
+        size_t pooledCount = 0;
+        for (const auto& slab : g_caveSlabs) {
+            if (slab.inPool) ++pooledCount;
+        }
+        for (auto it = g_caveSlabs.begin(); it != g_caveSlabs.end();) {
+            if (!it->inPool && it->generation == gen) {
+                if (pooledCount < 4) {
+                    it->inPool = true;
+                    it->used = 0;
+                    it->generation = 0;
+                    ++pooledCount;
+                    ++it;
+                } else {
+                    if (it->base) toFree.push_back(it->base);
+                    it = g_caveSlabs.erase(it);
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (uint8_t* p : toFree) {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+}
+
+size_t GetCommittedModCaveBytes() {
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    size_t total = 0;
+    for (const auto& slab : g_caveSlabs) {
+        if (slab.generation != 0 || slab.inPool) {
+            total += slab.cap;
+        }
+    }
+    return total;
+}
+
+bool AreAnyThreadsInRanges(const std::vector<AddressRange>& ranges) {
+    if (ranges.empty()) return false;
+    return !ExecuteQuiesced(ranges.data(), ranges.size(), nullptr, 0, 1);
 }
 
 void EmitJmpAbs(uint8_t* buf, uintptr_t target) {
@@ -733,14 +1081,13 @@ bool EmitJmpRel32(uint8_t* buf, uintptr_t fromVa, uintptr_t toVa) {
     return true;
 }
 
-bool BuildRelocatedTrampoline(
+bool RelocateStolenInstructions(
     uintptr_t srcAddr,
     size_t stolenLen,
-    uint8_t* caveBuf,
-    size_t caveCap,
-    size_t& outWritten) {
-    outWritten = 0;
-    if (!IsReadable(srcAddr, stolenLen) || !caveBuf || caveCap < stolenLen + 32) {
+    uintptr_t dstVa,
+    std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    if (!IsReadable(srcAddr, stolenLen) || stolenLen == 0) {
         return false;
     }
 
@@ -752,23 +1099,26 @@ bool BuildRelocatedTrampoline(
 
     const uint8_t* src = reinterpret_cast<const uint8_t*>(srcAddr);
     size_t srcPos = 0;
-    size_t dstPos = 0;
+    outBytes.reserve(stolenLen + 32);
 
     while (srcPos < stolenLen) {
         DecodedInstr ins{};
         if (!DecodeInstruction(src + srcPos, kIs64, ins) || ins.length == 0) {
+            outBytes.clear();
             return false;
         }
         if (srcPos + ins.length > stolenLen) {
+            outBytes.clear();
             return false;
         }
 
         uintptr_t oldInstrVa = srcAddr + srcPos;
         uintptr_t oldEndVa = oldInstrVa + ins.length;
-        uintptr_t newInstrVa = reinterpret_cast<uintptr_t>(caveBuf + dstPos);
+        size_t dstPos = outBytes.size();
+        uintptr_t newInstrVa = dstVa + dstPos;
 
         if (ins.isRelBranch) {
-            if (ins.relSize == 2) return false;
+            if (ins.relSize == 2) { outBytes.clear(); return false; }
             intptr_t disp = 0;
             if (ins.relSize == 1) {
                 disp = static_cast<int8_t>(src[srcPos + ins.relOffset]);
@@ -780,78 +1130,107 @@ bool BuildRelocatedTrampoline(
             uintptr_t targetVa = static_cast<uintptr_t>(static_cast<intptr_t>(oldEndVa) + disp);
 
             if (ins.opcode == 0xEB || ins.opcode == 0xE9) {
-                if (dstPos + 16 > caveCap) return false;
                 if (WithinRel32(newInstrVa, targetVa)) {
-                    EmitJmpRel32(caveBuf + dstPos, newInstrVa, targetVa);
-                    dstPos += 5;
+                    outBytes.resize(dstPos + 5);
+                    EmitJmpRel32(outBytes.data() + dstPos, newInstrVa, targetVa);
                 } else {
-                    EmitJmpAbs(caveBuf + dstPos, targetVa);
 #ifdef TML_X64
-                    dstPos += 14;
+                    outBytes.resize(dstPos + 14);
+                    EmitJmpAbs(outBytes.data() + dstPos, targetVa);
 #else
-                    dstPos += 5;
+                    outBytes.resize(dstPos + 5);
+                    EmitJmpAbs(outBytes.data() + dstPos, targetVa);
 #endif
                 }
             } else if (ins.opcode == 0xE8) {
-                if (dstPos + 20 > caveCap) return false;
                 if (WithinRel32(newInstrVa, targetVa)) {
                     int32_t newRel = static_cast<int32_t>(static_cast<intptr_t>(targetVa) - static_cast<intptr_t>(newInstrVa + 5));
-                    caveBuf[dstPos++] = 0xE8;
-                    std::memcpy(caveBuf + dstPos, &newRel, 4);
-                    dstPos += 4;
+                    outBytes.push_back(0xE8);
+                    outBytes.resize(dstPos + 5);
+                    std::memcpy(outBytes.data() + dstPos + 1, &newRel, 4);
                 } else {
 #ifdef TML_X64
                     // call [rip+2]; jmp +8; dq targetVa
-                    caveBuf[dstPos + 0] = 0xFF;
-                    caveBuf[dstPos + 1] = 0x15;
+                    outBytes.resize(dstPos + 16);
+                    uint8_t* p = outBytes.data() + dstPos;
+                    p[0] = 0xFF;
+                    p[1] = 0x15;
                     uint32_t disp2 = 2;
-                    std::memcpy(caveBuf + dstPos + 2, &disp2, 4);
-                    caveBuf[dstPos + 6] = 0xEB;
-                    caveBuf[dstPos + 7] = 0x08;
-                    std::memcpy(caveBuf + dstPos + 8, &targetVa, 8);
-                    dstPos += 16;
+                    std::memcpy(p + 2, &disp2, 4);
+                    p[6] = 0xEB;
+                    p[7] = 0x08;
+                    std::memcpy(p + 8, &targetVa, 8);
 #else
+                    outBytes.clear();
                     return false;
 #endif
                 }
             } else if (ins.isJcc) {
-                if (dstPos + 16 > caveCap) return false;
                 intptr_t newRel = static_cast<intptr_t>(targetVa) - static_cast<intptr_t>(newInstrVa + 6);
-                if (newRel < INT32_MIN || newRel > INT32_MAX) return false;
+                if (newRel < INT32_MIN || newRel > INT32_MAX) {
+                    outBytes.clear();
+                    return false;
+                }
                 int32_t rel32 = static_cast<int32_t>(newRel);
-                caveBuf[dstPos++] = 0x0F;
-                caveBuf[dstPos++] = static_cast<uint8_t>(0x80 | ins.jccCode);
-                std::memcpy(caveBuf + dstPos, &rel32, 4);
-                dstPos += 4;
+                outBytes.resize(dstPos + 6);
+                outBytes[dstPos + 0] = 0x0F;
+                outBytes[dstPos + 1] = static_cast<uint8_t>(0x80 | ins.jccCode);
+                std::memcpy(outBytes.data() + dstPos + 2, &rel32, 4);
             } else {
                 // LOOP / JCXZ cannot easily cross page boundaries
+                outBytes.clear();
                 return false;
             }
         } else if (ins.isRipRelative) {
-            if (dstPos + ins.length > caveCap) return false;
-            std::memcpy(caveBuf + dstPos, src + srcPos, ins.length);
+            outBytes.resize(dstPos + ins.length);
+            std::memcpy(outBytes.data() + dstPos, src + srcPos, ins.length);
             int32_t oldDisp = 0;
             std::memcpy(&oldDisp, src + srcPos + ins.dispOffset, 4);
             uintptr_t absTarget = static_cast<uintptr_t>(static_cast<intptr_t>(oldEndVa) + oldDisp);
             uintptr_t newEndVa = newInstrVa + ins.length;
             intptr_t newDisp = static_cast<intptr_t>(absTarget) - static_cast<intptr_t>(newEndVa);
             if (newDisp < INT32_MIN || newDisp > INT32_MAX) {
+                outBytes.clear();
                 return false;
             }
             int32_t newDisp32 = static_cast<int32_t>(newDisp);
-            std::memcpy(caveBuf + dstPos + ins.dispOffset, &newDisp32, 4);
-            dstPos += ins.length;
+            std::memcpy(outBytes.data() + dstPos + ins.dispOffset, &newDisp32, 4);
         } else {
-            if (dstPos + ins.length > caveCap) return false;
-            std::memcpy(caveBuf + dstPos, src + srcPos, ins.length);
-            dstPos += ins.length;
+            outBytes.resize(dstPos + ins.length);
+            std::memcpy(outBytes.data() + dstPos, src + srcPos, ins.length);
         }
 
         srcPos += ins.length;
     }
 
+    return true;
+}
+
+bool BuildRelocatedTrampoline(
+    uintptr_t srcAddr,
+    size_t stolenLen,
+    uint8_t* caveBuf,
+    size_t caveCap,
+    size_t& outWritten) {
+    outWritten = 0;
+    if (!caveBuf || caveCap < stolenLen + 16) {
+        return false;
+    }
+
+    std::vector<uint8_t> reloc;
+    uintptr_t caveVa = reinterpret_cast<uintptr_t>(caveBuf);
+    if (!RelocateStolenInstructions(srcAddr, stolenLen, caveVa, reloc)) {
+        return false;
+    }
+    if (reloc.size() > caveCap) {
+        return false;
+    }
+
+    std::memcpy(caveBuf, reloc.data(), reloc.size());
+    size_t dstPos = reloc.size();
+
     uintptr_t resumeVa = srcAddr + stolenLen;
-    uintptr_t jmpFromVa = reinterpret_cast<uintptr_t>(caveBuf + dstPos);
+    uintptr_t jmpFromVa = caveVa + dstPos;
     if (WithinRel32(jmpFromVa, resumeVa)) {
         if (dstPos + 5 > caveCap) return false;
         EmitJmpRel32(caveBuf + dstPos, jmpFromVa, resumeVa);
@@ -881,10 +1260,87 @@ bool ApplyPatchBytes(uintptr_t addr, const uint8_t* data, size_t len, const std:
     rec.origBytes.resize(len);
     std::memcpy(rec.origBytes.data(), reinterpret_cast<const void*>(addr), len);
 
-    if (!SafeWrite(addr, data, len)) {
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(g_memMutex);
+        if (g_patchBatchActive) {
+            PendingPatchOp pending;
+            pending.rec = std::move(rec);
+            pending.newBytes.assign(data, data + len);
+            g_pendingBatch.push_back(std::move(pending));
+            return true;
+        }
     }
 
+    AddressRange range{addr, addr + len};
+    PatchWriteOp op{addr, data, len};
+    if (!ExecuteQuiesced(&range, 1, &op, 1, 64)) {
+        if (!SafeWrite(addr, data, len)) {
+            return false;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    g_patchLedger.push_back(std::move(rec));
+    return true;
+}
+
+void BeginPatchBatch() {
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    g_patchBatchActive = true;
+    g_pendingBatch.clear();
+}
+
+bool CommitPatchBatch() {
+    std::vector<PendingPatchOp> batch;
+    {
+        std::lock_guard<std::mutex> lock(g_memMutex);
+        g_patchBatchActive = false;
+        batch.swap(g_pendingBatch);
+    }
+    if (batch.empty()) return true;
+
+    std::vector<PatchWriteOp> ops;
+    std::vector<AddressRange> ranges;
+    ops.reserve(batch.size());
+    ranges.reserve(batch.size());
+    for (const auto& item : batch) {
+        ops.push_back(PatchWriteOp{item.rec.addr, item.newBytes.data(), item.newBytes.size()});
+        ranges.push_back(AddressRange{item.rec.addr, item.rec.addr + item.newBytes.size()});
+    }
+
+    bool allOk = true;
+    if (!ExecuteQuiesced(ranges.data(), ranges.size(), ops.data(), ops.size(), 64)) {
+        for (const auto& item : batch) {
+            if (!SafeWrite(item.rec.addr, item.newBytes.data(), item.newBytes.size())) {
+                allOk = false;
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    for (auto& item : batch) {
+        g_patchLedger.push_back(std::move(item.rec));
+    }
+    return allOk;
+}
+
+bool WritePatchBytesDirect(uintptr_t addr, const uint8_t* data, size_t len) {
+    if (addr == 0 || !data || len == 0 || !IsReadable(addr, len)) return false;
+    AddressRange range{addr, addr + len};
+    PatchWriteOp op{addr, data, len};
+    if (!ExecuteQuiesced(&range, 1, &op, 1, 64)) {
+        return SafeWrite(addr, data, len);
+    }
+    return true;
+}
+
+bool RecordPatchOriginal(uintptr_t addr, size_t len, const std::string& label) {
+    if (addr == 0 || len == 0 || !IsReadable(addr, len)) return false;
+    PatchRecord rec;
+    rec.addr = addr;
+    rec.label = label;
+    rec.origBytes.resize(len);
+    std::memcpy(rec.origBytes.data(), reinterpret_cast<const void*>(addr), len);
     std::lock_guard<std::mutex> lock(g_memMutex);
     g_patchLedger.push_back(std::move(rec));
     return true;
@@ -913,20 +1369,38 @@ void RevertAllPatches() {
         std::lock_guard<std::mutex> lock(g_memMutex);
         toRevert.swap(g_patchLedger);
     }
+    if (toRevert.empty()) return;
+
+    std::vector<PatchWriteOp> ops;
+    std::vector<AddressRange> ranges;
+    ops.reserve(toRevert.size());
+    ranges.reserve(toRevert.size());
     for (auto it = toRevert.rbegin(); it != toRevert.rend(); ++it) {
-        if (!SafeWrite(it->addr, it->origBytes.data(), it->origBytes.size())) {
-            logger::LogWarn("Failed reverting patch '%s' at 0x%llX",
-                            it->label.c_str(), static_cast<unsigned long long>(it->addr));
+        if (it->addr != 0 && !it->origBytes.empty()) {
+            ops.push_back(PatchWriteOp{it->addr, it->origBytes.data(), it->origBytes.size()});
+            ranges.push_back(AddressRange{it->addr, it->addr + it->origBytes.size()});
         }
     }
-    if (!toRevert.empty()) {
-        logger::LogInfo("Reverted %zu active memory patch(es).", toRevert.size());
+
+    if (!ops.empty() && !ExecuteQuiesced(ranges.data(), ranges.size(), ops.data(), ops.size(), 64)) {
+        for (auto it = toRevert.rbegin(); it != toRevert.rend(); ++it) {
+            if (!SafeWrite(it->addr, it->origBytes.data(), it->origBytes.size())) {
+                logger::LogWarn("Failed reverting patch '%s' at 0x%llX",
+                                it->label.c_str(), static_cast<unsigned long long>(it->addr));
+            }
+        }
     }
+    logger::LogInfo("Reverted %zu active memory patch(es).", toRevert.size());
 }
 
 size_t GetActivePatchCount() {
     std::lock_guard<std::mutex> lock(g_memMutex);
     return g_patchLedger.size();
+}
+
+void SetSpecialSymbolResolver(std::function<uintptr_t(const std::string&)> fn) {
+    std::lock_guard<std::mutex> lock(g_memMutex);
+    g_specialSymResolver = std::move(fn);
 }
 
 // ============================================================================
@@ -1061,12 +1535,24 @@ bool ResolveAddressExpression(
     if (s[0] == '@') {
         std::string symName = ToLowerAscii(Trim(s.substr(1)));
         auto it = syms.symbols.find(symName);
-        if (it == syms.symbols.end()) {
-            outError = "unknown symbol '@" + s.substr(1) + "'";
-            return false;
+        if (it != syms.symbols.end()) {
+            outAddr = it->second;
+            return true;
         }
-        outAddr = it->second;
-        return true;
+        std::function<uintptr_t(const std::string&)> resolver;
+        {
+            std::lock_guard<std::mutex> lock(g_memMutex);
+            resolver = g_specialSymResolver;
+        }
+        if (resolver) {
+            uintptr_t resolved = resolver(symName);
+            if (resolved != 0) {
+                outAddr = resolved;
+                return true;
+            }
+        }
+        outError = "unknown symbol '@" + s.substr(1) + "'";
+        return false;
     }
 
     // 2. "exe"

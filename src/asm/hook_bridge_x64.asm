@@ -113,6 +113,11 @@ TML_HookEnterThunk PROC
     jmp qword ptr [rsp - 8]
 TML_HookEnterThunk ENDP
 
+PUBLIC TML_HookEnterThunkEnd
+TML_HookEnterThunkEnd PROC
+    ret
+TML_HookEnterThunkEnd ENDP
+
 PUBLIC TML_HookLeaveThunk
 TML_HookLeaveThunk PROC
     push rax
@@ -152,5 +157,53 @@ TML_HookLeaveThunk PROC
     add rsp, 50h
     ret
 TML_HookLeaveThunk ENDP
+
+PUBLIC TML_InvokeX64
+TML_InvokeX64 PROC
+    ; RCX = fnAddr, RDX = gpArgs (8*u64), R8 = xmmArgs (4*u64), R9 = outRax, [RSP+28h] = outXmm0
+    push rbx
+    push r12
+    push r13
+    push r14
+    ; Stack pushed 0x20 bytes; outXmm0 is now at [rsp + 48h], RSP is 8 mod 16
+    mov r12, rcx
+    mov rbx, rdx
+    mov rax, r8
+    mov r13, r9
+    mov r14, [rsp + 48h]
+
+    sub rsp, 48h ; 32B shadow + 32B stack args + 8B alignment
+
+    mov r10, [rbx + 20h]
+    mov [rsp + 20h], r10
+    mov r10, [rbx + 28h]
+    mov [rsp + 28h], r10
+    mov r10, [rbx + 30h]
+    mov [rsp + 30h], r10
+    mov r10, [rbx + 38h]
+    mov [rsp + 38h], r10
+
+    movq xmm0, qword ptr [rax + 00h]
+    movq xmm1, qword ptr [rax + 08h]
+    movq xmm2, qword ptr [rax + 10h]
+    movq xmm3, qword ptr [rax + 18h]
+
+    mov rcx, [rbx + 00h]
+    mov rdx, [rbx + 08h]
+    mov r8,  [rbx + 10h]
+    mov r9,  [rbx + 18h]
+
+    call r12
+
+    mov [r13], rax
+    movq qword ptr [r14], xmm0
+
+    add rsp, 48h
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+TML_InvokeX64 ENDP
 
 END

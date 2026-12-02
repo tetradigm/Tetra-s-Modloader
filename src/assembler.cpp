@@ -173,6 +173,527 @@ std::vector<std::string> SplitOperands(const std::string& s) {
     return res;
 }
 
+namespace {
+
+struct AsmConstVal {
+    int64_t iVal = 0;
+    bool isFloat = false;
+    double fVal = 0.0;
+};
+
+int64_t Float32Bits(double v) {
+    float f32 = static_cast<float>(v);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f32, 4);
+    return static_cast<int64_t>(bits);
+}
+
+class AsmExprParser {
+public:
+    AsmExprParser(
+        const std::string& expr,
+        const AssembleContext& ctx,
+        const std::unordered_map<std::string, uintptr_t>& labels,
+        int pass)
+        : s_(expr), ctx_(ctx), labels_(labels), pass_(pass) {}
+
+    bool Parse(AsmConstVal& out, std::string& outErr) {
+        pos_ = 0;
+        if (!ParseOr(out, outErr)) {
+            return false;
+        }
+        SkipWs();
+        if (pos_ < s_.size()) {
+            outErr = "unexpected trailing token in expression: '" + s_.substr(pos_) + "'";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    const std::string& s_;
+    const AssembleContext& ctx_;
+    const std::unordered_map<std::string, uintptr_t>& labels_;
+    int pass_ = 1;
+    size_t pos_ = 0;
+
+    void SkipWs() {
+        while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n')) {
+            ++pos_;
+        }
+    }
+
+    bool MatchChar(char c) {
+        SkipWs();
+        if (pos_ < s_.size() && s_[pos_] == c) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    bool MatchTwo(char c1, char c2) {
+        SkipWs();
+        if (pos_ + 1 < s_.size() && s_[pos_] == c1 && s_[pos_ + 1] == c2) {
+            pos_ += 2;
+            return true;
+        }
+        return false;
+    }
+
+    bool ParseOr(AsmConstVal& out, std::string& outErr) {
+        if (!ParseXor(out, outErr)) return false;
+        while (MatchChar('|')) {
+            AsmConstVal rhs{};
+            if (!ParseXor(rhs, outErr)) return false;
+            if (out.isFloat || rhs.isFloat) {
+                outErr = "bitwise '|' requires integer operands";
+                return false;
+            }
+            out.iVal = static_cast<int64_t>(static_cast<uint64_t>(out.iVal) | static_cast<uint64_t>(rhs.iVal));
+        }
+        return true;
+    }
+
+    bool ParseXor(AsmConstVal& out, std::string& outErr) {
+        if (!ParseAnd(out, outErr)) return false;
+        while (MatchChar('^')) {
+            AsmConstVal rhs{};
+            if (!ParseAnd(rhs, outErr)) return false;
+            if (out.isFloat || rhs.isFloat) {
+                outErr = "bitwise '^' requires integer operands";
+                return false;
+            }
+            out.iVal = static_cast<int64_t>(static_cast<uint64_t>(out.iVal) ^ static_cast<uint64_t>(rhs.iVal));
+        }
+        return true;
+    }
+
+    bool ParseAnd(AsmConstVal& out, std::string& outErr) {
+        if (!ParseShift(out, outErr)) return false;
+        while (true) {
+            SkipWs();
+            if (pos_ < s_.size() && s_[pos_] == '&') {
+                // Distinguish binary '&' from unary '&$Var' only if already in binary position: always binary here
+                ++pos_;
+                AsmConstVal rhs{};
+                if (!ParseShift(rhs, outErr)) return false;
+                if (out.isFloat || rhs.isFloat) {
+                    outErr = "bitwise '&' requires integer operands";
+                    return false;
+                }
+                out.iVal = static_cast<int64_t>(static_cast<uint64_t>(out.iVal) & static_cast<uint64_t>(rhs.iVal));
+            } else {
+                break;
+            }
+        }
+        return true;
+    }
+
+    bool ParseShift(AsmConstVal& out, std::string& outErr) {
+        if (!ParseAddSub(out, outErr)) return false;
+        while (true) {
+            bool isShl = MatchTwo('<', '<');
+            bool isShr = !isShl && MatchTwo('>', '>');
+            if (!isShl && !isShr) break;
+            AsmConstVal rhs{};
+            if (!ParseAddSub(rhs, outErr)) return false;
+            if (out.isFloat || rhs.isFloat) {
+                outErr = "shift operator requires integer operands";
+                return false;
+            }
+            if (rhs.iVal < 0 || rhs.iVal >= 64) {
+                out.iVal = 0;
+            } else if (isShl) {
+                out.iVal = static_cast<int64_t>(static_cast<uint64_t>(out.iVal) << rhs.iVal);
+            } else {
+                out.iVal = out.iVal >> rhs.iVal;
+            }
+        }
+        return true;
+    }
+
+    bool ParseAddSub(AsmConstVal& out, std::string& outErr) {
+        if (!ParseMulDiv(out, outErr)) return false;
+        while (true) {
+            bool isAdd = MatchChar('+');
+            bool isSub = !isAdd && MatchChar('-');
+            if (!isAdd && !isSub) break;
+            AsmConstVal rhs{};
+            if (!ParseMulDiv(rhs, outErr)) return false;
+            if (out.isFloat || rhs.isFloat) {
+                double da = out.isFloat ? out.fVal : static_cast<double>(out.iVal);
+                double db = rhs.isFloat ? rhs.fVal : static_cast<double>(rhs.iVal);
+                out.isFloat = true;
+                out.fVal = isAdd ? (da + db) : (da - db);
+                out.iVal = Float32Bits(out.fVal);
+            } else {
+                uint64_t ua = static_cast<uint64_t>(out.iVal);
+                uint64_t ub = static_cast<uint64_t>(rhs.iVal);
+                out.iVal = static_cast<int64_t>(isAdd ? (ua + ub) : (ua - ub));
+            }
+        }
+        return true;
+    }
+
+    bool ParseMulDiv(AsmConstVal& out, std::string& outErr) {
+        if (!ParseUnary(out, outErr)) return false;
+        while (true) {
+            SkipWs();
+            if (pos_ >= s_.size()) break;
+            char op = s_[pos_];
+            if (op != '*' && op != '/' && op != '%') break;
+            ++pos_;
+            AsmConstVal rhs{};
+            if (!ParseUnary(rhs, outErr)) return false;
+            if (op == '%') {
+                if (out.isFloat || rhs.isFloat) {
+                    outErr = "modulo '%' requires integer operands";
+                    return false;
+                }
+                if (rhs.iVal == 0) {
+                    outErr = "division by zero in assembler expression";
+                    return false;
+                }
+                if (out.iVal == INT64_MIN && rhs.iVal == -1) {
+                    out.iVal = 0;
+                } else {
+                    out.iVal = out.iVal % rhs.iVal;
+                }
+            } else if (out.isFloat || rhs.isFloat) {
+                double da = out.isFloat ? out.fVal : static_cast<double>(out.iVal);
+                double db = rhs.isFloat ? rhs.fVal : static_cast<double>(rhs.iVal);
+                if (op == '/' && db == 0.0) {
+                    outErr = "division by zero in assembler expression";
+                    return false;
+                }
+                out.isFloat = true;
+                out.fVal = (op == '*') ? (da * db) : (da / db);
+                out.iVal = Float32Bits(out.fVal);
+            } else {
+                if (op == '*') {
+                    out.iVal = static_cast<int64_t>(static_cast<uint64_t>(out.iVal) * static_cast<uint64_t>(rhs.iVal));
+                } else {
+                    if (rhs.iVal == 0) {
+                        outErr = "division by zero in assembler expression";
+                        return false;
+                    }
+                    if (out.iVal == INT64_MIN && rhs.iVal == -1) {
+                        out.iVal = INT64_MIN;
+                    } else {
+                        out.iVal = out.iVal / rhs.iVal;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    bool ParseUnary(AsmConstVal& out, std::string& outErr) {
+        SkipWs();
+        if (MatchChar('+')) {
+            return ParseUnary(out, outErr);
+        }
+        if (MatchChar('-')) {
+            if (!ParseUnary(out, outErr)) return false;
+            if (out.isFloat) {
+                out.fVal = -out.fVal;
+                out.iVal = Float32Bits(out.fVal);
+            } else {
+                out.iVal = static_cast<int64_t>(0ULL - static_cast<uint64_t>(out.iVal));
+            }
+            return true;
+        }
+        if (MatchChar('~')) {
+            if (!ParseUnary(out, outErr)) return false;
+            if (out.isFloat) {
+                outErr = "bitwise '~' requires integer operand";
+                return false;
+            }
+            out.iVal = ~out.iVal;
+            return true;
+        }
+        return ParsePrimary(out, outErr);
+    }
+
+    static bool IsIdentStart(char c) {
+        return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '.';
+    }
+    static bool IsIdentCont(char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
+    }
+
+    bool ParsePrimary(AsmConstVal& out, std::string& outErr) {
+        SkipWs();
+        if (pos_ >= s_.size()) {
+            outErr = "unexpected end of expression";
+            return false;
+        }
+
+        // Parenthesized sub-expression
+        if (s_[pos_] == '(') {
+            ++pos_;
+            if (!ParseOr(out, outErr)) return false;
+            if (!MatchChar(')')) {
+                outErr = "missing closing ')' in expression";
+                return false;
+            }
+            return true;
+        }
+
+        // &$VarName -> live runtime slot numeric payload address
+        if (pos_ + 1 < s_.size() && s_[pos_] == '&' && s_[pos_ + 1] == '$') {
+            pos_ += 2;
+            size_t start = pos_;
+            while (pos_ < s_.size() && IsIdentCont(s_[pos_])) {
+                ++pos_;
+            }
+            if (pos_ == start) {
+                outErr = "expected variable name after '&$'";
+                return false;
+            }
+            std::string vname = ToLowerAscii(s_.substr(start, pos_ - start));
+            uintptr_t addr = 0;
+            if (ctx_.resolveVarAddr) {
+                addr = ctx_.resolveVarAddr(vname);
+            }
+            if (addr == 0) {
+                outErr = "unknown variable address '&$" + vname + "'";
+                return false;
+            }
+            out.isFloat = false;
+            out.fVal = 0.0;
+            out.iVal = static_cast<int64_t>(addr);
+            return true;
+        }
+
+        // $VarName -> compile-time variable value
+        if (s_[pos_] == '$') {
+            ++pos_;
+            size_t start = pos_;
+            while (pos_ < s_.size() && IsIdentCont(s_[pos_])) {
+                ++pos_;
+            }
+            if (pos_ == start) {
+                outErr = "expected variable name after '$'";
+                return false;
+            }
+            std::string rawName = s_.substr(start, pos_ - start);
+            std::string vname = ToLowerAscii(rawName);
+            if (ctx_.vars) {
+                auto it = ctx_.vars->find(vname);
+                if (it != ctx_.vars->end()) {
+                    if (it->second.isFloat) {
+                        out.isFloat = true;
+                        out.fVal = it->second.fVal;
+                        out.iVal = Float32Bits(out.fVal);
+                    } else {
+                        out.isFloat = false;
+                        out.fVal = 0.0;
+                        out.iVal = it->second.iVal;
+                    }
+                    return true;
+                }
+            }
+            outErr = "unknown variable '$" + rawName + "'";
+            return false;
+        }
+
+        // @Symbol (allows ':' for @data:Name, @var:Name, @buf:N)
+        if (s_[pos_] == '@') {
+            ++pos_;
+            size_t start = pos_;
+            while (pos_ < s_.size() && (IsIdentCont(s_[pos_]) || s_[pos_] == ':')) {
+                ++pos_;
+            }
+            if (pos_ == start) {
+                outErr = "expected symbol name after '@'";
+                return false;
+            }
+            std::string sym = "@" + s_.substr(start, pos_ - start);
+            if (ctx_.resolveSpecialSym) {
+                uintptr_t sp = ctx_.resolveSpecialSym(sym);
+                if (sp != 0) {
+                    out.iVal = static_cast<int64_t>(sp);
+                    return true;
+                }
+            }
+            if (ctx_.symbols) {
+                uintptr_t resolved = 0;
+                std::string rerr;
+                if (mem::ResolveAddressExpression(sym, *ctx_.symbols, resolved, rerr)) {
+                    out.iVal = static_cast<int64_t>(resolved);
+                    return true;
+                }
+            }
+            if (pass_ == 1) {
+                out.iVal = static_cast<int64_t>(ctx_.caveVa);
+                return true;
+            }
+            outErr = "unresolved symbol '" + sym + "'";
+            return false;
+        }
+
+        // Numeric literal
+        if (std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+            size_t start = pos_;
+            bool isHex = (pos_ + 1 < s_.size() && s_[pos_] == '0' && (s_[pos_ + 1] == 'x' || s_[pos_ + 1] == 'X'));
+            bool hasDot = false;
+            if (isHex) {
+                pos_ += 2;
+                size_t hexStart = pos_;
+                while (pos_ < s_.size() && std::isxdigit(static_cast<unsigned char>(s_[pos_]))) {
+                    ++pos_;
+                }
+                if (pos_ == hexStart) {
+                    outErr = "invalid hex literal in expression";
+                    return false;
+                }
+            } else {
+                while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                    ++pos_;
+                }
+                if (pos_ < s_.size() && s_[pos_] == '.') {
+                    hasDot = true;
+                    ++pos_;
+                    while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                        ++pos_;
+                    }
+                }
+            }
+            if (pos_ < s_.size() && IsIdentStart(s_[pos_])) {
+                outErr = "invalid numeric literal suffix near '" + s_.substr(start, pos_ - start + 1) + "'";
+                return false;
+            }
+            std::string tok = s_.substr(start, pos_ - start);
+            if (hasDot) {
+                char* end = nullptr;
+                double dv = std::strtod(tok.c_str(), &end);
+                if (end != tok.c_str() && *end == '\0') {
+                    out.isFloat = true;
+                    out.fVal = dv;
+                    out.iVal = Float32Bits(dv);
+                    return true;
+                }
+                outErr = "invalid float literal '" + tok + "'";
+                return false;
+            }
+            char* end = nullptr;
+            uint64_t uv = _strtoui64(tok.c_str(), &end, 0);
+            if (end != tok.c_str() && *end == '\0') {
+                out.isFloat = false;
+                out.fVal = 0.0;
+                out.iVal = static_cast<int64_t>(uv);
+                return true;
+            }
+            outErr = "invalid integer literal '" + tok + "'";
+            return false;
+        }
+
+        // Identifiers, built-in labels, va(...)/rva(...)/aob(...)/export(...), local labels, symbols
+        if (IsIdentStart(s_[pos_])) {
+            size_t start = pos_;
+            while (pos_ < s_.size() && IsIdentCont(s_[pos_])) {
+                ++pos_;
+            }
+            std::string ident = s_.substr(start, pos_ - start);
+            std::string lower = ToLowerAscii(ident);
+
+            // Check va(...), rva(...), aob(...), export(...)
+            if (lower == "va" || lower == "rva" || lower == "aob" || lower == "export") {
+                size_t saved = pos_;
+                SkipWs();
+                if (pos_ < s_.size() && s_[pos_] == '(') {
+                    int depth = 0;
+                    bool inQuote = false;
+                    char quoteCh = 0;
+                    size_t closePos = std::string::npos;
+                    for (size_t i = pos_; i < s_.size(); ++i) {
+                        char c = s_[i];
+                        if (inQuote) {
+                            if (c == quoteCh && (i == 0 || s_[i - 1] != '\\')) {
+                                inQuote = false;
+                            }
+                        } else {
+                            if (c == '"' || c == '\'') {
+                                inQuote = true;
+                                quoteCh = c;
+                            } else if (c == '(') {
+                                ++depth;
+                            } else if (c == ')') {
+                                --depth;
+                                if (depth == 0) {
+                                    closePos = i;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (closePos == std::string::npos) {
+                        outErr = "unterminated '" + ident + "(...)' expression";
+                        return false;
+                    }
+                    std::string fullCall = s_.substr(start, closePos - start + 1);
+                    pos_ = closePos + 1;
+                    if (ctx_.symbols) {
+                        uintptr_t resolved = 0;
+                        std::string rerr;
+                        if (mem::ResolveAddressExpression(fullCall, *ctx_.symbols, resolved, rerr)) {
+                            out.iVal = static_cast<int64_t>(resolved);
+                            return true;
+                        }
+                        outErr = rerr.empty() ? ("failed to resolve '" + fullCall + "'") : rerr;
+                        return false;
+                    }
+                    outErr = "symbol table unavailable for '" + fullCall + "'";
+                    return false;
+                }
+                pos_ = saved;
+            }
+
+            if (lower == "resume") {
+                out.iVal = static_cast<int64_t>(ctx_.resumeVa);
+                return true;
+            }
+            if (lower == "trampoline" || lower == "orig") {
+                if (ctx_.trampolineVa == 0) {
+                    outErr = "trampoline/orig unavailable: stolen instructions could not be relocated";
+                    return false;
+                }
+                out.iVal = static_cast<int64_t>(ctx_.trampolineVa);
+                return true;
+            }
+
+            auto lit = labels_.find(lower);
+            if (lit != labels_.end()) {
+                out.iVal = static_cast<int64_t>(lit->second);
+                return true;
+            }
+
+            if (ctx_.symbols) {
+                uintptr_t resolved = 0;
+                std::string rerr;
+                if (mem::ResolveAddressExpression(ident, *ctx_.symbols, resolved, rerr)) {
+                    out.iVal = static_cast<int64_t>(resolved);
+                    return true;
+                }
+            }
+
+            if (pass_ == 1) {
+                out.iVal = static_cast<int64_t>(ctx_.caveVa);
+                return true;
+            }
+            outErr = "unresolved assembler operand/symbol: '" + ident + "'";
+            return false;
+        }
+
+        outErr = "unexpected character '" + std::string(1, s_[pos_]) + "' in expression '" + s_ + "'";
+        return false;
+    }
+};
+
+} // namespace
+
 bool EvalAsmValue(
     const std::string& expr,
     const AssembleContext& ctx,
@@ -182,110 +703,15 @@ bool EvalAsmValue(
     bool& outIsFloat,
     double& outFloat,
     std::string& outErr) {
-    outIsFloat = false;
-    outFloat = 0.0;
-    std::string s = Trim(expr);
-    if (s.empty()) {
-        outErr = "empty expression";
+    AsmConstVal val{};
+    AsmExprParser parser(expr, ctx, labels, pass);
+    if (!parser.Parse(val, outErr)) {
         return false;
     }
-
-    // Handle leading unary + / -
-    bool neg = false;
-    if (s[0] == '-') {
-        neg = true;
-        s = Trim(s.substr(1));
-    } else if (s[0] == '+') {
-        s = Trim(s.substr(1));
-    }
-
-    std::string lower = ToLowerAscii(s);
-
-    // Built-in labels
-    if (lower == "resume") {
-        outInt = static_cast<int64_t>(ctx.resumeVa);
-        if (neg) outInt = -outInt;
-        return true;
-    }
-    if (lower == "trampoline" || lower == "orig") {
-        outInt = static_cast<int64_t>(ctx.trampolineVa);
-        if (neg) outInt = -outInt;
-        return true;
-    }
-
-    // $VarName
-    if (s[0] == '$') {
-        std::string vname = ToLowerAscii(Trim(s.substr(1)));
-        if (ctx.vars) {
-            auto it = ctx.vars->find(vname);
-            if (it != ctx.vars->end()) {
-                if (it->second.isFloat) {
-                    outIsFloat = true;
-                    outFloat = neg ? -it->second.fVal : it->second.fVal;
-                    float f32 = static_cast<float>(outFloat);
-                    uint32_t bits = 0;
-                    std::memcpy(&bits, &f32, 4);
-                    outInt = static_cast<int64_t>(bits);
-                } else {
-                    outInt = neg ? -it->second.iVal : it->second.iVal;
-                }
-                return true;
-            }
-        }
-        outErr = "unknown variable '$" + s.substr(1) + "'";
-        return false;
-    }
-
-    // Local label
-    auto lit = labels.find(lower);
-    if (lit != labels.end()) {
-        outInt = static_cast<int64_t>(lit->second);
-        if (neg) outInt = -outInt;
-        return true;
-    }
-
-    // Numeric literal (int or float)
-    if (std::isdigit(static_cast<unsigned char>(s[0]))) {
-        if (s.find('.') != std::string::npos && lower.rfind("0x", 0) != 0) {
-            char* end = nullptr;
-            double dv = std::strtod(s.c_str(), &end);
-            if (end != s.c_str() && *Trim(end).c_str() == '\0') {
-                outIsFloat = true;
-                outFloat = neg ? -dv : dv;
-                float f32 = static_cast<float>(outFloat);
-                uint32_t bits = 0;
-                std::memcpy(&bits, &f32, 4);
-                outInt = static_cast<int64_t>(bits);
-                return true;
-            }
-        }
-        char* end = nullptr;
-        uint64_t uv = _strtoui64(s.c_str(), &end, 0);
-        if (end != s.c_str() && *Trim(end).c_str() == '\0') {
-            outInt = neg ? -static_cast<int64_t>(uv) : static_cast<int64_t>(uv);
-            return true;
-        }
-    }
-
-    // Symbol / va() / exe+ / aob()
-    if (ctx.symbols) {
-        uintptr_t resolved = 0;
-        std::string rerr;
-        if (mem::ResolveAddressExpression(s, *ctx.symbols, resolved, rerr)) {
-            outInt = static_cast<int64_t>(resolved);
-            if (neg) outInt = -outInt;
-            return true;
-        }
-    }
-
-    if (pass == 1) {
-        // Forward label placeholder in pass 1
-        outInt = static_cast<int64_t>(ctx.caveVa);
-        return true;
-    }
-
-    outErr = "unresolved assembler operand/symbol: '" + expr + "'";
-    return false;
+    outInt = val.iVal;
+    outIsFloat = val.isFloat;
+    outFloat = val.fVal;
+    return true;
 }
 
 bool ParseMemOperand(
@@ -343,20 +769,27 @@ bool ParseMemOperand(
             std::string lhs = Trim(tok.substr(0, star));
             std::string rhs = Trim(tok.substr(star + 1));
             RegDesc r{};
-            int sc = std::atoi(rhs.c_str());
-            if (!LookupReg(lhs, r)) {
+            bool isIdxScale = LookupReg(lhs, r) && !r.isXmm;
+            if (!isIdxScale && LookupReg(rhs, r) && !r.isXmm) {
                 std::swap(lhs, rhs);
-                sc = std::atoi(rhs.c_str());
+                isIdxScale = true;
             }
-            if (LookupReg(lhs, r) && !r.isXmm && (sc == 1 || sc == 2 || sc == 4 || sc == 8) && tsign == 1) {
-                if (out.hasIndex) {
-                    outErr = "multiple index registers in memory operand";
-                    return false;
+            if (isIdxScale && tsign == 1) {
+                int64_t scVal = 0;
+                bool scF = false;
+                double scFv = 0.0;
+                std::string scErr;
+                if (EvalAsmValue(rhs, ctx, labels, pass, scVal, scF, scFv, scErr) && !scF &&
+                    (scVal == 1 || scVal == 2 || scVal == 4 || scVal == 8)) {
+                    if (out.hasIndex) {
+                        outErr = "multiple index registers in memory operand";
+                        return false;
+                    }
+                    out.hasIndex = true;
+                    out.indexReg = r.code;
+                    out.scale = static_cast<uint8_t>(scVal);
+                    continue;
                 }
-                out.hasIndex = true;
-                out.indexReg = r.code;
-                out.scale = static_cast<uint8_t>(sc);
-                continue;
             }
         }
 
@@ -538,8 +971,9 @@ public:
                     return true;
                 }
                 // Check if absolute address is within +-2GB of RIP
+                // CurVa() is prior to 1-byte ModRM and 4-byte disp32 (+5 total)
                 uintptr_t target = static_cast<uintptr_t>(rmOp.disp);
-                uintptr_t nextRip = CurVa() + 4 + immTailBytes;
+                uintptr_t nextRip = CurVa() + 5 + immTailBytes;
                 intptr_t rel = static_cast<intptr_t>(target) - static_cast<intptr_t>(nextRip);
                 if (rel >= INT32_MIN && rel <= INT32_MAX) {
                     U8(static_cast<uint8_t>((reg3 << 3) | 5));
@@ -676,7 +1110,16 @@ bool AssembleLine(
 
     // Pseudo-instruction: emit_stolen
     if (mnem == "emit_stolen") {
-        em.Bytes(ctx.stolenRelocatedBytes.data(), ctx.stolenRelocatedBytes.size());
+        if (ctx.stolenSrcVa == 0 || ctx.stolenLen == 0) {
+            outErr = "emit_stolen unavailable: no stolen instruction range";
+            return false;
+        }
+        std::vector<uint8_t> reloc;
+        if (!mem::RelocateStolenInstructions(ctx.stolenSrcVa, ctx.stolenLen, em.CurVa(), reloc)) {
+            outErr = "emit_stolen failed: could not relocate stolen instructions";
+            return false;
+        }
+        em.Bytes(reloc.data(), reloc.size());
         return true;
     }
 

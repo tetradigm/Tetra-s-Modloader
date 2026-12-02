@@ -2,6 +2,7 @@
 
 #include "common.h"
 
+#include <functional>
 #include <unordered_map>
 
 namespace tml::mem {
@@ -36,6 +37,11 @@ struct PatchRecord {
     std::string label;
 };
 
+struct AddressRange {
+    uintptr_t start = 0;
+    uintptr_t end = 0; // exclusive
+};
+
 struct SymbolTable {
     uintptr_t exeBase = 0;
     uintptr_t canonicalImageBase = 0;
@@ -50,6 +56,8 @@ uintptr_t RebaseVa(uintptr_t canonicalVa, uintptr_t canonicalBase);
 bool IsReadable(uintptr_t addr, size_t len);
 bool SafeRead(uintptr_t addr, void* outBuf, size_t len);
 bool SafeWrite(uintptr_t addr, const void* data, size_t len);
+bool FastRead(uintptr_t addr, void* outBuf, size_t len);
+bool FastWrite(uintptr_t addr, const void* data, size_t len);
 
 bool ParseAobPattern(const std::string& patternStr, std::vector<AobByte>& outPattern);
 bool MatchAobAt(uintptr_t addr, const std::vector<AobByte>& pattern);
@@ -70,8 +78,23 @@ bool DecodeInstruction(const uint8_t* code, bool is64, DecodedInstr& out);
 bool ComputeStolenLength(uintptr_t addr, size_t minBytes, size_t& outStolenLen);
 
 uint8_t* AllocCaveNear(uintptr_t target, size_t size);
+uint8_t* AllocPersistentCaveNear(uintptr_t target, size_t size);
+uint8_t* AllocDataNear(uintptr_t target, size_t size);
+uint64_t GetCurrentCaveGeneration();
+uint64_t AdvanceCaveGeneration();
+std::vector<AddressRange> GetCaveRangesForGeneration(uint64_t gen);
+void ReclaimCaveGeneration(uint64_t gen);
+size_t GetCommittedModCaveBytes();
+bool AreAnyThreadsInRanges(const std::vector<AddressRange>& ranges);
 void EmitJmpAbs(uint8_t* buf, uintptr_t target);
 bool EmitJmpRel32(uint8_t* buf, uintptr_t fromVa, uintptr_t toVa);
+
+// Relocates `stolenLen` bytes from `srcAddr` as if placed at `dstVa`.
+bool RelocateStolenInstructions(
+    uintptr_t srcAddr,
+    size_t stolenLen,
+    uintptr_t dstVa,
+    std::vector<uint8_t>& outBytes);
 
 // Relocates `stolenLen` bytes from `srcAddr` into `caveBuf` and appends a jump to `srcAddr + stolenLen`.
 bool BuildRelocatedTrampoline(
@@ -85,8 +108,14 @@ bool BuildRelocatedTrampoline(
 bool ApplyPatchBytes(uintptr_t addr, const uint8_t* data, size_t len, const std::string& label);
 bool ApplyPatchNops(uintptr_t addr, size_t len, const std::string& label);
 bool PatchJumpToCave(uintptr_t addr, size_t stolenLen, uintptr_t caveTarget, const std::string& label);
+void BeginPatchBatch();
+bool CommitPatchBatch();
+bool WritePatchBytesDirect(uintptr_t addr, const uint8_t* data, size_t len);
+bool RecordPatchOriginal(uintptr_t addr, size_t len, const std::string& label);
 void RevertAllPatches();
 size_t GetActivePatchCount();
+
+void SetSpecialSymbolResolver(std::function<uintptr_t(const std::string&)> fn);
 
 // Address expression resolver (va(...), exe+0x..., "mod.dll"+0x..., export(...), @sym, aob(...))
 bool ResolveAddressExpression(

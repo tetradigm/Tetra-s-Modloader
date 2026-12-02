@@ -13,11 +13,24 @@ $MoveSpeedMult = 3.0
 $StatCap = 32767
 $HudEnabled = 1
 $HudCorner = 1
+$HotBonus = 7
+$LiveScale = 3
+$LiveToggle = 0
+
+[Data]
+name = TestFlags
+size = 64
+init = "0A 00 00 00"
 
 [Symbol]
 @HelperAdd = export("exe", "Test_HelperAdd")
 @PlayerPtrFn = export("exe", "Test_GetPlayerPtr")
 @MoveCallSite = aob("E8 ?? ?? ?? ??", section=".tcode")
+@GetFileAttrA = export("kernel32.dll", "GetFileAttributesA")
+@TestStrLen = export("exe", "Test_StrLen")
+@AddFloats = export("exe", "Test_AddFloats")
+@AddDoubles = export("exe", "Test_AddDoubles")
+@MixedArgs = export("exe", "Test_MixedArgs")
 
 [Patch]
 name = "ItemCapPatch"
@@ -62,6 +75,64 @@ on_enter = {
 }
 
 [Hook]
+name = "DoubleEarlyHook"
+target = export("exe", "Test_ReturnEarlyDouble")
+on_enter = {
+    dreturn_val(9.125)
+}
+
+[Hook]
+name = "Phase1CallProbeHook"
+target = export("exe", "Test_Phase1CallProbe")
+on_enter = {
+    u32[arg1 + 0] = call(@GetFileAttrA, "stdcall", "C:\\Windows")
+    u32[arg1 + 4] = call(@TestStrLen, "HelloWorld")
+    f32[arg1 + 8] = fcall(@AddFloats, 1.5, 2.25)
+    f64[arg1 + 16] = dcall(@AddDoubles, f64(1.25), f64(2.5))
+    f32[arg1 + 24] = fcall(@MixedArgs, 10, 1.5, 2, 0.5)
+    return_val(0)
+}
+
+[Hook]
+name = "LastErrorPreservationHook"
+target = export("exe", "Test_LastErrorTarget")
+on_enter = {
+    p = call(@PlayerPtrFn)
+    v = u32[p + 0]
+    log("LastErrorCheck v={v}")
+}
+
+[Hook]
+name = "FiberWorkHook"
+target = export("exe", "Test_FiberWork")
+on_enter = {
+    localTag = arg1 + 100
+}
+on_leave = {
+    ret = ret + localTag + arg1
+}
+
+[Hook]
+name = "StressTargetHook"
+target = export("exe", "Test_StressTarget")
+on_enter = {
+    arg1 = arg1 + 1
+    m = $ExpMultiplier
+}
+on_leave = {
+    ret = ret + 1
+    s = @HelperAdd
+}
+
+[Hook]
+name = "TriggerReloadHook"
+target = export("exe", "Test_RequestReloadNow")
+on_enter = {
+    reload_mods()
+    return_val(0)
+}
+
+[Hook]
 name = "MoveCallSiteHook"
 target = @MoveCallSite
 call_site = true
@@ -76,6 +147,53 @@ name = "ProbeTest"
 target = export("exe", "Test_TraceProbe")
 max_hits = 5
 message = "id={arg1} tag={str(arg2)}"
+
+[Patch]
+name = "LiveTogglePatch"
+target = aob("B8 22 22 22 22 90 90 C3", section=".tcode")
+expected = "B8 22 22 22 22 90 90 C3"
+offset = 1
+u32 = 0x77777777
+enabled_if = $LiveToggle == 1
+
+[Hook]
+name = "BenchFilterHook"
+target = export("exe", "Test_BenchTarget")
+filter = arg1 == 999
+on_enter = {
+    arg2 = arg2 + 777
+}
+
+[Hook]
+name = "HotVmHook"
+target = export("exe", "Test_HotVmTarget")
+on_enter = {
+    arg1 = arg1 + $HotBonus
+}
+
+[Hook]
+name = "LiveToggleHook"
+target = export("exe", "Test_ToggleHook")
+enabled_if = $LiveToggle == 1
+on_enter = {
+    arg1 = arg1 + 1000
+}
+
+[Hook]
+name = "MutatePhase3VarsHook"
+target = export("exe", "Test_MutatePhase3Vars")
+on_enter = {
+    $LiveScale = arg1
+    u32[@data:TestFlags] = arg2
+    u32[@buf:30] = arg3
+}
+
+[Hook]
+name = "SetLiveToggleHook"
+target = export("exe", "Test_SetLiveToggle")
+on_enter = {
+    $LiveToggle = arg1
+}
 
 [Tick]
 name = "ShieldLockTick"

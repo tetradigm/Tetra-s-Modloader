@@ -4,6 +4,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -65,6 +66,19 @@ __declspec(allocate(".tcode")) uint8_t Stub_AnchorWait[16] = {
     0x4C, 0x8B, 0xC9,
     0xC3
 };
+
+// 5) Stub_EmitStolenTest(int32_t takeBranch):
+//    test ecx, ecx; je +7 (to 0x0B); mov eax, [rip + 8] (to 0x12); ret; mov eax, 0x55555555; ret; nop; dd 0x12345678
+__declspec(allocate(".tcode")) uint8_t Stub_EmitStolenTest[32] = {
+    0x85, 0xC9,                         // test ecx, ecx
+    0x74, 0x07,                         // je +7 -> offset 0x0B
+    0x8B, 0x05, 0x08, 0x00, 0x00, 0x00, // mov eax, [rip + 8] -> offset 0x12
+    0xC3,                               // ret
+    0xB8, 0x55, 0x55, 0x55, 0x55,       // mov eax, 0x55555555
+    0xC3,                               // ret
+    0x90,                               // pad
+    0x78, 0x56, 0x34, 0x12              // 0x12345678
+};
 #else
 // 1) Stub_GetItemCap: mov eax, 20; ret  (B8 14 00 00 00 C3)
 __declspec(allocate(".tcode")) uint8_t Stub_GetItemCap[16] = {
@@ -100,7 +114,42 @@ __declspec(allocate(".tcode")) uint8_t Stub_AnchorWait[16] = {
     0x4C, 0x8B, 0xC9,
     0xC3
 };
+
+// 5) Stub_EmitStolenTest(int32_t takeBranch):
+//    mov eax, [esp+4]; test eax, eax; je +6 (to 0x0E); mov eax, 0x12345678; ret; mov eax, 0x55555555; ret
+__declspec(allocate(".tcode")) uint8_t Stub_EmitStolenTest[32] = {
+    0x8B, 0x44, 0x24, 0x04,       // mov eax, [esp+4]
+    0x85, 0xC0,                   // test eax, eax
+    0x74, 0x06,                   // je +6 -> offset 0x0E
+    0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+    0xC3,                         // ret
+    0xB8, 0x55, 0x55, 0x55, 0x55, // mov eax, 0x55555555
+    0xC3                          // ret
+};
 #endif
+
+// 6) Phase 3 stubs (identical encodings on x64 and x86 __cdecl)
+//    Stub_LiveDataTest: mov eax, 0x11111111; nop*10; ret
+__declspec(allocate(".tcode")) uint8_t Stub_LiveDataTest[32] = {
+    0xB8, 0x11, 0x11, 0x11, 0x11,
+    0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90,
+    0xC3
+};
+
+//    Stub_TogglePatch: mov eax, 0x22222222; nop*2; ret
+__declspec(allocate(".tcode")) uint8_t Stub_TogglePatch[16] = {
+    0xB8, 0x22, 0x22, 0x22, 0x22,
+    0x90, 0x90,
+    0xC3
+};
+
+//    Stub_ToggleCave: mov eax, 0x33333333; nop*5; ret
+__declspec(allocate(".tcode")) uint8_t Stub_ToggleCave[32] = {
+    0xB8, 0x33, 0x33, 0x33, 0x33,
+    0x90, 0x90, 0x90, 0x90, 0x90,
+    0xC3
+};
 
 } // namespace
 
@@ -154,6 +203,89 @@ __declspec(dllexport) __declspec(noinline) uintptr_t __cdecl Test_GetPlayerPtr()
     return reinterpret_cast<uintptr_t>(&g_player);
 }
 
+struct Phase1Results {
+    uint32_t winAttr;
+    uint32_t strLen;
+    float addF;
+    uint32_t pad;
+    double addD;
+    float mixedF;
+};
+
+__declspec(dllexport) __declspec(noinline) uint32_t __cdecl Test_StrLen(const char* s) {
+    return s ? static_cast<uint32_t>(std::strlen(s)) : 0u;
+}
+
+__declspec(dllexport) __declspec(noinline) float __cdecl Test_AddFloats(float a, float b) {
+    return a + b;
+}
+
+__declspec(dllexport) __declspec(noinline) double __cdecl Test_AddDoubles(double a, double b) {
+    return a + b;
+}
+
+__declspec(dllexport) __declspec(noinline) float __cdecl Test_MixedArgs(int32_t tag, float a, int32_t scale, float b) {
+    return static_cast<float>(tag) + a * static_cast<float>(scale) + b;
+}
+
+__declspec(dllexport) __declspec(noinline) double __cdecl Test_ReturnEarlyDouble(double x) {
+    return x + 1.0;
+}
+
+volatile uint32_t g_reloadSink = 0;
+volatile uint32_t g_stressSalt = 0;
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_LastErrorTarget(int32_t x) {
+    return x + 7;
+}
+
+__declspec(dllexport) __declspec(noinline) void __cdecl Test_Phase1CallProbe(Phase1Results* res) {
+    if (res) {
+        res->winAttr = INVALID_FILE_ATTRIBUTES;
+        res->strLen = 0;
+        res->addF = 0.0f;
+        res->addD = 0.0;
+        res->mixedF = 0.0f;
+    }
+}
+
+__declspec(dllexport) __declspec(noinline) uint32_t __cdecl Test_FiberWork(uint32_t id, LPVOID switchTo) {
+    if (switchTo) {
+        SwitchToFiber(switchTo);
+    }
+    return id * 10u;
+}
+
+__declspec(dllexport) __declspec(noinline) uint32_t __cdecl Test_StressTarget(uint32_t x) {
+    return x + 1u + g_stressSalt;
+}
+
+__declspec(dllexport) __declspec(noinline) void __cdecl Test_RequestReloadNow() {
+    g_reloadSink += 1u;
+}
+
+volatile uint32_t g_p3Sink = 0;
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_BenchTarget(int32_t id, int32_t val) {
+    return val + (id == 0x7FFFFFFE ? 1 : 0) + static_cast<int32_t>(g_p3Sink & 0u);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_HotVmTarget(int32_t x) {
+    return x * 2 + static_cast<int32_t>(g_p3Sink & 0u);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_ToggleHook(int32_t x) {
+    return x + 13 + static_cast<int32_t>(g_p3Sink & 0u);
+}
+
+__declspec(dllexport) __declspec(noinline) void __cdecl Test_MutatePhase3Vars(int32_t scale, int32_t flag, int32_t bufVal) {
+    g_p3Sink = static_cast<uint32_t>(scale + flag + bufVal);
+}
+
+__declspec(dllexport) __declspec(noinline) void __cdecl Test_SetLiveToggle(int32_t val) {
+    g_p3Sink = static_cast<uint32_t>(val * 3 + 7);
+}
+
 } // extern "C"
 
 static void PatchMoveCallSite() {
@@ -197,22 +329,71 @@ static std::string ReadWholeFile(const std::wstring& path) {
     return out;
 }
 
+static size_t CountLogOccurrences(const std::wstring& logPath, const std::string& needle) {
+    std::string txt = ReadWholeFile(logPath);
+    size_t cnt = 0;
+    size_t pos = 0;
+    while ((pos = txt.find(needle, pos)) != std::string::npos) {
+        ++cnt;
+        pos += needle.size();
+    }
+    return cnt;
+}
+
 static bool WaitForLogContains(const std::wstring& logPath, const std::string& needle, size_t minCount, int timeoutMs) {
     auto start = std::chrono::steady_clock::now();
     while (true) {
-        std::string txt = ReadWholeFile(logPath);
-        size_t cnt = 0;
-        size_t pos = 0;
-        while ((pos = txt.find(needle, pos)) != std::string::npos) {
-            ++cnt;
-            pos += needle.size();
-        }
-        if (cnt >= minCount) return true;
+        if (CountLogOccurrences(logPath, needle) >= minCount) return true;
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
         if (elapsed >= timeoutMs) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+}
+
+struct FiberPairState {
+    LPVOID mainFiber = nullptr;
+    LPVOID fiberA = nullptr;
+    LPVOID fiberB = nullptr;
+    uint32_t resA = 0;
+    uint32_t resB = 0;
+};
+
+static VOID WINAPI FiberAProc(LPVOID param) {
+    auto* st = static_cast<FiberPairState*>(param);
+    for (int i = 0; i < 20; ++i) {
+        st->resA = Test_FiberWork(7, st->fiberB);
+        SwitchToFiber(st->fiberB);
+    }
+    SwitchToFiber(st->mainFiber);
+}
+
+static VOID WINAPI FiberBProc(LPVOID param) {
+    auto* st = static_cast<FiberPairState*>(param);
+    for (int i = 0; i < 20; ++i) {
+        st->resB = Test_FiberWork(13, st->fiberA);
+        SwitchToFiber(st->mainFiber);
+    }
+    SwitchToFiber(st->mainFiber);
+}
+
+static size_t MeasureNearExecRwBytes() {
+    uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    uintptr_t lo = (exe > 0x10000000ULL) ? (exe - 0x10000000ULL) : 0x10000ULL;
+    uintptr_t hi = exe + 0x10000000ULL;
+    size_t total = 0;
+    uintptr_t cur = lo;
+    while (cur < hi) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) break;
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) == PAGE_EXECUTE_READWRITE) {
+            total += mbi.RegionSize;
+        }
+        uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= cur) break;
+        cur = next;
+    }
+    return total;
 }
 
 static std::wstring GetExeDirW() {
@@ -231,13 +412,35 @@ static std::wstring GetExeDirW() {
         } \
     } while (0)
 
-int main() {
+int main(int argc, char** argv) {
     if (Stub_AnchorWait[0] == 0xFF) return 99;
     PatchMoveCallSite();
+
+    bool noRedirectCheck = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--no-redirect-check") == 0) {
+            noRedirectCheck = true;
+        }
+    }
 
     std::wstring exeDir = GetExeDirW();
     std::wstring logPath = exeDir + L"modloader.log";
     std::wstring modPath = exeDir + L"mods\\01_suite.txt";
+
+    if (noRedirectCheck) {
+        ASSERT_TRUE(WaitForLogContains(logPath, "Load complete:", 1, 5000),
+                    "Timed out waiting for Load complete in no-redirect mode");
+        HMODULE hKb = GetModuleHandleW(L"kernelbase.dll");
+        FARPROC pCfW = hKb ? GetProcAddress(hKb, "CreateFileW") : nullptr;
+        ASSERT_TRUE(pCfW != nullptr, "kernelbase!CreateFileW missing");
+        const uint8_t* code = reinterpret_cast<const uint8_t*>(pCfW);
+        ASSERT_TRUE(code[0] != 0xE9, "[BUG-9] CreateFileW should NOT be hooked when no redirect rules and empty mods\\files");
+        std::string logTxt = ReadWholeFile(logPath);
+        ASSERT_TRUE(logTxt.find("FileRedirect Win32 API hooks:") == std::string::npos,
+                    "[BUG-9] FileRedirect hooks were installed unexpectedly");
+        std::printf("[PASS] No-redirect check succeeded!\n");
+        return 0;
+    }
 
     // 1. Verify real proxy forwarding through version.dll
     DWORD dummyHandle = 0;
@@ -331,6 +534,45 @@ int main() {
         ReadFile(ha, buf, sizeof(buf) - 1, &read, nullptr);
         CloseHandle(ha);
         ASSERT_TRUE(std::strstr(buf, "MODDED_ASSET_OK") != nullptr, "[FileRedirect] CreateFileA wrong contents");
+
+        // BUG-9: invalid/null pointer safety in FileRedirect
+        ASSERT_TRUE(GetFileAttributesA(nullptr) == INVALID_FILE_ATTRIBUTES,
+                    "[BUG-9] GetFileAttributesA(nullptr) unexpected return");
+    }
+
+    // 11a. Phase 1 bug regression tests (BUG-3, BUG-5, BUG-6, BUG-7)
+    {
+        // BUG-3 & BUG-6: call() string first arg without ABI + x64 XMM float/double/mixed args
+        Phase1Results p1{};
+        Test_Phase1CallProbe(&p1);
+        const volatile Phase1Results* vp1 = &p1;
+        ASSERT_TRUE(vp1->winAttr != INVALID_FILE_ATTRIBUTES && (vp1->winAttr & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                    "[BUG-3] call(@GetFileAttrA, \"C:\\\\Windows\") failed");
+        ASSERT_TRUE(vp1->strLen == 10, "[BUG-3] call(@TestStrLen, \"HelloWorld\") failed");
+        ASSERT_TRUE(vp1->addF > 3.74f && vp1->addF < 3.76f, "[BUG-6] fcall(@AddFloats) failed");
+        ASSERT_TRUE(vp1->addD > 3.74 && vp1->addD < 3.76, "[BUG-6] dcall(@AddDoubles) failed");
+        ASSERT_TRUE(vp1->mixedF > 13.49f && vp1->mixedF < 13.51f, "[BUG-6] fcall(@MixedArgs) failed");
+
+        double dEarly = Test_ReturnEarlyDouble(1.0);
+        ASSERT_TRUE(dEarly > 9.124 && dEarly < 9.126, "[BUG-6] dreturn_val(9.125) failed");
+
+        // BUG-5: emit_stolen relocation with short je + [rip+disp32] at non-zero emitOffset
+        using FnEmitStolen = uint32_t(__cdecl*)(int32_t);
+        auto fnEmitStolen = reinterpret_cast<FnEmitStolen>(reinterpret_cast<void*>(Stub_EmitStolenTest));
+        ASSERT_TRUE(fnEmitStolen(0) == 0x55555555u, "[BUG-5] emit_stolen taken branch failed");
+        ASSERT_TRUE(fnEmitStolen(1) == 0x12345778u, "[BUG-5] emit_stolen fallthrough/reloc failed");
+
+        // BUG-7: GetLastError() preserved across [Hook] (with mem read + log) and [FileRedirect]
+        SetLastError(5);
+        int32_t leVal = Test_LastErrorTarget(42);
+        DWORD errAfterHook = GetLastError();
+        ASSERT_TRUE(leVal == 49 && errAfterHook == 5, "[BUG-7] [Hook] clobbered GetLastError()");
+
+        SetLastError(5);
+        DWORD attr = GetFileAttributesA("data\\test_override.txt");
+        DWORD errAfterRedir = GetLastError();
+        ASSERT_TRUE(attr != INVALID_FILE_ATTRIBUTES && errAfterRedir == 5,
+                    "[BUG-7] [FileRedirect] clobbered GetLastError()");
     }
 
     // 11b. Test DX11 In-Game Overlay Hook + [UI] Rendering
@@ -445,6 +687,165 @@ int main() {
         // $ExpMultiplier=5.0 -> (100*5)+1 + 15 = 516
         uint32_t exp2 = Test_CalcExp(&g_player, 100);
         ASSERT_TRUE(exp2 == 516, "Hot-reload did not update $ExpMultiplier to 5.0");
+    }
+
+    // 13. Phase 2 regression tests: Win32 Fiber on_leave (BUG-1) + Concurrent 500x Hot-Reload & Bounded Cave Memory (BUG-2, BUG-8)
+    {
+        bool fiberOk = true;
+        std::thread fiberThread([&]() {
+            FiberPairState st{};
+            st.mainFiber = ConvertThreadToFiber(nullptr);
+            if (!st.mainFiber) { fiberOk = false; return; }
+            st.fiberA = CreateFiber(0, FiberAProc, &st);
+            st.fiberB = CreateFiber(0, FiberBProc, &st);
+            if (!st.fiberA || !st.fiberB) { fiberOk = false; return; }
+            for (int i = 0; i < 20; ++i) {
+                st.resA = 0;
+                st.resB = 0;
+                SwitchToFiber(st.fiberA);
+                if (st.resA != 184u || st.resB != 256u) {
+                    fiberOk = false;
+                    break;
+                }
+            }
+            DeleteFiber(st.fiberA);
+            DeleteFiber(st.fiberB);
+            ConvertFiberToThread();
+        });
+        fiberThread.join();
+        ASSERT_TRUE(fiberOk, "[BUG-1] Win32 fiber on_leave shadow stack test failed");
+
+        size_t beforeExecRwBytes = MeasureNearExecRwBytes();
+        size_t baseReloads = CountLogOccurrences(logPath, "Hot-reload complete:");
+
+        std::atomic<bool> stopHammer{false};
+        std::atomic<uint64_t> stressCalls{0};
+        std::atomic<uint64_t> stressErrors{0};
+        std::thread hammer([&]() {
+            uint32_t k = 1;
+            while (!stopHammer.load(std::memory_order_acquire)) {
+                uint32_t got = Test_StressTarget(k);
+                if (got != k + 1u && got != k + 3u) {
+                    stressErrors.fetch_add(1, std::memory_order_relaxed);
+                }
+                stressCalls.fetch_add(1, std::memory_order_relaxed);
+                ++k;
+            }
+        });
+
+        constexpr size_t kReloadCount = 500;
+        for (size_t r = 1; r <= kReloadCount; ++r) {
+            Test_RequestReloadNow();
+            ASSERT_TRUE(WaitForLogContains(logPath, "Hot-reload complete:", baseReloads + r, 45000),
+                        "[BUG-2] Timed out waiting for concurrent hot-reload");
+        }
+
+        stopHammer.store(true, std::memory_order_release);
+        hammer.join();
+
+        if (stressCalls.load() <= 1000 || stressErrors.load() != 0) {
+            std::fprintf(stderr, "[BUG-2] stressCalls=%llu stressErrors=%llu\n",
+                         static_cast<unsigned long long>(stressCalls.load()),
+                         static_cast<unsigned long long>(stressErrors.load()));
+        }
+        ASSERT_TRUE(stressCalls.load() > 1000 && stressErrors.load() == 0,
+                    "[BUG-2] Concurrent hook/reload stress test saw errors or insufficient calls");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        size_t afterExecRwBytes = MeasureNearExecRwBytes();
+        ASSERT_TRUE(afterExecRwBytes <= beforeExecRwBytes + 256u * 1024u,
+                    "[BUG-8] Executable cave memory grew unboundedly across 500 hot-reloads");
+    }
+
+    // 14. Phase 3 regression tests & benchmark (BUG-4, LIM-1, LIM-2, LIM-3)
+    {
+        // BUG-4: filter correctness + 1,000,000-call filter fast-reject benchmark
+        ASSERT_TRUE(Test_BenchTarget(1, 10) == 10, "[BUG-4] filter non-match modified argument");
+        ASSERT_TRUE(Test_BenchTarget(999, 10) == 787, "[BUG-4] filter match did not run on_enter");
+
+        volatile int32_t benchId = 1;
+        volatile int32_t benchVal = 5;
+        volatile int64_t benchSum = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 1000000; ++i) {
+            benchSum += Test_BenchTarget(benchId, benchVal);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double filterMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::printf("[BENCH] 1,000,000 filtered hook calls: %.2f ms (sum=%lld)\n",
+                    filterMs, static_cast<long long>(benchSum));
+        ASSERT_TRUE(benchSum == 5000000LL, "[BUG-4] 1M filtered calls produced wrong result");
+        ASSERT_TRUE(filterMs < 1000.0, "[BUG-4] 1M filtered hook calls exceeded 1000 ms (<1us/call target)");
+
+        // Unfiltered hot VM path benchmark (100,000 calls reading bound $HotBonus)
+        volatile int32_t hotIn = 3;
+        volatile int64_t hotSum = 0;
+        auto h0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100000; ++i) {
+            hotSum += Test_HotVmTarget(hotIn); // (3 + 7) * 2 = 20
+        }
+        auto h1 = std::chrono::steady_clock::now();
+        double hotMs = std::chrono::duration<double, std::milli>(h1 - h0).count();
+        std::printf("[BENCH] 100,000 unfiltered VM hook calls: %.2f ms (sum=%lld)\n",
+                    hotMs, static_cast<long long>(hotSum));
+        ASSERT_TRUE(hotSum == 2000000LL, "[BUG-4] 100k hot VM hook calls produced wrong result");
+
+        // LIM-1 + LIM-3: live &$LiveScale, @data:TestFlags, @buf:30, and assembler constant expressions without reload
+        using FnRetInt32 = uint32_t(__cdecl*)();
+        auto fnLiveData = reinterpret_cast<FnRetInt32>(reinterpret_cast<void*>(Stub_LiveDataTest));
+        auto fnTogglePatch = reinterpret_cast<FnRetInt32>(reinterpret_cast<void*>(Stub_TogglePatch));
+        auto fnToggleCave = reinterpret_cast<FnRetInt32>(reinterpret_cast<void*>(Stub_ToggleCave));
+
+        // Initial: $LiveScale=3 + @data:TestFlags=10 + @buf:30=0 + ($StatCap-32760)=7 + ((1<<3)+2)=10 => 30
+        uint32_t v0 = fnLiveData();
+        ASSERT_TRUE(v0 == 30u, "[LIM-1/LIM-3] Initial live data + asm expr codecave result mismatch");
+
+        // Mutate $LiveScale=20, @data:TestFlags=40, @buf:30=5 WITHOUT reload -> expect 20+40+5+17 = 82
+        Test_MutatePhase3Vars(20, 40, 5);
+        uint32_t v1 = fnLiveData();
+        ASSERT_TRUE(v1 == 82u, "[LIM-1] Live &$Var / @data: / @buf: mutation not reflected immediately");
+
+        // LIM-2: enabled_if live toggling on [Patch], [Codecave], and [Hook]
+        volatile int32_t toggleArg = 5;
+        ASSERT_TRUE(fnTogglePatch() == 0x22222222u, "[LIM-2] Initial [Patch] enabled_if=0 should not apply");
+        ASSERT_TRUE(fnToggleCave() == 0x33333333u, "[LIM-2] Initial [Codecave] enabled_if=0 should not apply");
+        ASSERT_TRUE(Test_ToggleHook(toggleArg) == 18, "[LIM-2] Initial [Hook] enabled_if=0 should not apply");
+
+        Test_SetLiveToggle(1);
+        bool allOn = false;
+        uint32_t lastP = 0, lastC = 0;
+        int32_t lastH = 0;
+        for (int waitMs = 0; waitMs < 500; waitMs += 10) {
+            lastP = fnTogglePatch();
+            lastC = fnToggleCave();
+            lastH = Test_ToggleHook(toggleArg);
+            if (lastP == 0x77777777u && lastC == 0x88888888u && lastH == 1018) {
+                allOn = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!allOn) {
+            std::fprintf(stderr, "[LIM-2] ON mismatch: patch=0x%08X cave=0x%08X hook=%d\n", lastP, lastC, lastH);
+        }
+        ASSERT_TRUE(allOn, "[LIM-2] Live toggle ON failed for [Patch]/[Codecave]/[Hook]");
+
+        Test_SetLiveToggle(0);
+        bool allOff = false;
+        for (int waitMs = 0; waitMs < 500; waitMs += 10) {
+            lastP = fnTogglePatch();
+            lastC = fnToggleCave();
+            lastH = Test_ToggleHook(toggleArg);
+            if (lastP == 0x22222222u && lastC == 0x33333333u && lastH == 18) {
+                allOff = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!allOff) {
+            std::fprintf(stderr, "[LIM-2] OFF mismatch: patch=0x%08X cave=0x%08X hook=%d\n", lastP, lastC, lastH);
+        }
+        ASSERT_TRUE(allOff, "[LIM-2] Live toggle OFF revert failed for [Patch]/[Codecave]/[Hook]");
     }
 
     std::printf("[PASS] All TxtModLoader tests succeeded!\n");

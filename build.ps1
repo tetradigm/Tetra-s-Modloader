@@ -150,6 +150,35 @@ ShowGuiOnStartup=1
             throw "test_game.exe failed for $arch (exit code $LASTEXITCODE)"
         }
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $testDir
+
+        # Secondary check (BUG-9): empty mods\files and no [FileRedirect] must NOT install Win32 file hooks
+        $noRedirDir = Join-Path $root "tests\run_noredir_$arch"
+        if (Test-Path -LiteralPath $noRedirDir) {
+            Remove-Item -Recurse -Force -LiteralPath $noRedirDir
+        }
+        New-Item -ItemType Directory -Path (Join-Path $noRedirDir 'mods\files') -Force | Out-Null
+        $cmd2 = "`"$vcvars`" >nul && cl /nologo /std:c++17 /O2 /W4 /EHsc /MT `"$testSrc`" /Fe:`"$(Join-Path $noRedirDir 'test_game.exe')`" /Fo`"$noRedirDir\\`""
+        cmd /c $cmd2
+        if ($LASTEXITCODE -ne 0) { throw "Failed building no-redirect test_game.exe for $arch" }
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $noRedirDir 'test_game.obj'), (Join-Path $noRedirDir 'test_game.lib'), (Join-Path $noRedirDir 'test_game.exp')
+        Copy-Item -LiteralPath (Join-Path $root "dist\$arch\version.dll") -Destination (Join-Path $noRedirDir 'version.dll') -Force
+        @"
+[Loader]
+Enabled=1
+ModsDir=mods
+LooseFilesDir=mods\files
+LooseFileOverride=1
+LogLevel=2
+TraceFileOpens=0
+EnableGui=0
+"@ | Set-Content -LiteralPath (Join-Path $noRedirDir 'modloader.ini') -Encoding ASCII
+        & (Join-Path $noRedirDir 'test_game.exe') --no-redirect-check
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "--- modloader.log (no-redirect $arch) ---"
+            Get-Content -LiteralPath (Join-Path $noRedirDir 'modloader.log') -ErrorAction SilentlyContinue | Write-Host
+            throw "test_game.exe --no-redirect-check failed for $arch (exit code $LASTEXITCODE)"
+        }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $noRedirDir
     }
 
     Run-ArchTest -arch 'x64' -vcvars $vcvars64
