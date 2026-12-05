@@ -65,6 +65,30 @@ void ResolvePaths(HMODULE selfModule) {
     g_logPath = g_dllDir + L"modloader.log";
 }
 
+void AppendFileLocked(const std::string& fullLine) {
+    if (g_logPath.empty()) {
+        return;
+    }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        HANDLE h = CreateFileW(
+            g_logPath.c_str(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(h, fullLine.data(), static_cast<DWORD>(fullLine.size()), &written, nullptr);
+            CloseHandle(h);
+            break;
+        }
+        if (GetLastError() != ERROR_SHARING_VIOLATION) break;
+        Sleep(1);
+    }
+}
+
 void WriteLineLocked(const char* prefix, const char* msg) {
     LastErrorGuard lastErrGuard;
     SYSTEMTIME st{};
@@ -92,25 +116,7 @@ void WriteLineLocked(const char* prefix, const char* msg) {
     g_recentLines.push_back(fullText);
 
     if (!g_logPath.empty()) {
-        std::string fullLine = fullText + "\n";
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            HANDLE h = CreateFileW(
-                g_logPath.c_str(),
-                FILE_APPEND_DATA,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                nullptr,
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                DWORD written = 0;
-                WriteFile(h, fullLine.data(), static_cast<DWORD>(fullLine.size()), &written, nullptr);
-                CloseHandle(h);
-                break;
-            }
-            if (GetLastError() != ERROR_SHARING_VIOLATION) break;
-            Sleep(1);
-        }
+        AppendFileLocked(fullText + "\n");
     }
 
     if (g_consoleAllocated && g_consoleVisible) {
@@ -251,6 +257,9 @@ void Init(HMODULE selfModule) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     if (g_initialized) return;
 
+    std::vector<std::string> preInitLines(g_recentLines.begin(), g_recentLines.end());
+    g_recentLines.clear();
+
     ResolvePaths(selfModule);
 
     std::wstring prevLog = g_dllDir + L"modloader.prev.log";
@@ -273,6 +282,14 @@ void Init(HMODULE selfModule) {
     g_initialized = true;
     WriteLineLocked("INFO", ("TxtModLoader (" TML_ARCH_STR ") initialized | DLL=" + WideToUtf8(g_dllName) +
                              " | EXE=" + WideToUtf8(g_exeName)).c_str());
+
+    for (const auto& line : preInitLines) {
+        if (g_recentLines.size() >= kMaxRecentLines) {
+            g_recentLines.pop_front();
+        }
+        g_recentLines.push_back(line);
+        AppendFileLocked(line + "\n");
+    }
 }
 
 void Shutdown() {

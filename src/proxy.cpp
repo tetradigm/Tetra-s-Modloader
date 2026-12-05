@@ -1,6 +1,7 @@
 #include "proxy.h"
 #include "logger.h"
 #include "mod_manager.h"
+#include "proxy_config.h"
 
 #include "generated/proxy_table.inc"
 
@@ -8,7 +9,7 @@
 #include <mutex>
 
 extern "C" {
-FARPROC g_proxyProcs[kProxyTotalSlots] = {};
+FARPROC g_proxyProcs[kProxySlotCount] = {};
 }
 
 namespace tml::proxy {
@@ -19,32 +20,22 @@ HMODULE g_selfModule = nullptr;
 HMODULE g_realModule = nullptr;
 std::mutex g_resolveMutex;
 std::atomic<bool> g_loadedReal{false};
-std::wstring g_proxyDllName;
 std::wstring g_proxyDllDir;
 std::wstring g_chainDllPath;
-
-bool IsSupportedSystemProxyName(const std::wstring& lowerName) {
-    static const wchar_t* const kNames[] = {
-        L"version.dll",
-        L"winmm.dll",
-        L"dinput8.dll",
-        L"dxgi.dll",
-        L"xinput1_3.dll",
-        L"xinput1_4.dll",
-        L"xinput9_1_0.dll",
-        L"dsound.dll",
-        L"msimg32.dll",
-    };
-    for (const wchar_t* n : kNames) {
-        if (lowerName == n) return true;
-    }
-    return false;
-}
 
 std::wstring ReadIniString(const std::wstring& iniPath, const wchar_t* key) {
     wchar_t buf[MAX_PATH] = {};
     GetPrivateProfileStringW(L"Loader", key, L"", buf, MAX_PATH, iniPath.c_str());
-    return Trim(WideToUtf8(buf)).empty() ? L"" : std::wstring(buf);
+    std::wstring s(buf);
+    size_t b = 0;
+    while (b < s.size() && (s[b] == L' ' || s[b] == L'\t' || s[b] == L'\r' || s[b] == L'\n')) {
+        ++b;
+    }
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == L' ' || s[e - 1] == L'\t' || s[e - 1] == L'\r' || s[e - 1] == L'\n')) {
+        --e;
+    }
+    return s.substr(b, e - b);
 }
 
 void EnsureRealDllLoaded() {
@@ -67,39 +58,46 @@ void EnsureRealDllLoaded() {
     if (!g_chainDllPath.empty()) {
         std::wstring fullChain = g_chainDllPath;
         bool isRel = (fullChain.find(L':') == std::wstring::npos) &&
-                     (fullChain.rfind(L"\\\\", 0) != 0);
-        if (isRel && !logger::GetDllDir().empty()) {
-            fullChain = logger::GetDllDir() + fullChain;
+                     !fullChain.empty() &&
+                     (fullChain[0] != L'\\') &&
+                     (fullChain[0] != L'/');
+        if (isRel && !g_proxyDllDir.empty()) {
+            fullChain = g_proxyDllDir + fullChain;
         }
         g_realModule = LoadLibraryW(fullChain.c_str());
-        if (g_realModule) {
+        if (g_realModule && g_realModule == g_selfModule) {
+            FreeLibrary(g_realModule);
+            g_realModule = nullptr;
+            logger::LogError("ChainDll '%s' resolves to self; ignoring and falling back to System32",
+                             WideToUtf8(fullChain).c_str());
+        } else if (g_realModule) {
             logger::LogInfo("Proxy forwarding via ChainDll: %s", WideToUtf8(fullChain).c_str());
             g_loadedReal.store(true, std::memory_order_release);
             return;
+        } else {
+            logger::LogWarn("Failed loading ChainDll '%s' (err=%lu), falling back to System32",
+                            WideToUtf8(fullChain).c_str(), GetLastError());
         }
-        logger::LogWarn("Failed loading ChainDll '%s' (err=%lu), falling back to System32",
-                        WideToUtf8(fullChain).c_str(), GetLastError());
     }
 
-    std::wstring lowerName = ToLowerWide(g_proxyDllName);
-    if (IsSupportedSystemProxyName(lowerName)) {
-        wchar_t sysDir[MAX_PATH] = {};
-        UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
-        if (len > 0 && len < MAX_PATH) {
-            std::wstring sysPath(sysDir, len);
-            if (sysPath.back() != L'\\') sysPath.push_back(L'\\');
-            sysPath += lowerName;
-            g_realModule = LoadLibraryW(sysPath.c_str());
-            if (g_realModule) {
-                logger::LogInfo("Proxy forwarding to system DLL: %s", WideToUtf8(sysPath).c_str());
-            } else {
-                logger::LogError("Failed loading system DLL '%s' (err=%lu)",
-                                 WideToUtf8(sysPath).c_str(), GetLastError());
-            }
+    wchar_t sysDir[MAX_PATH] = {};
+    UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring sysPath(sysDir, len);
+        if (sysPath.back() != L'\\') sysPath.push_back(L'\\');
+        sysPath += TML_PROXY_DLL_NAME_W;
+        g_realModule = LoadLibraryW(sysPath.c_str());
+        if (g_realModule && g_realModule == g_selfModule) {
+            FreeLibrary(g_realModule);
+            g_realModule = nullptr;
+            logger::LogError("System DLL '%s' resolved to self; proxy forwarding disabled",
+                             WideToUtf8(sysPath).c_str());
+        } else if (g_realModule) {
+            logger::LogInfo("Proxy forwarding to system DLL: %s", WideToUtf8(sysPath).c_str());
+        } else {
+            logger::LogError("Failed loading system DLL '%s' (err=%lu)",
+                             WideToUtf8(sysPath).c_str(), GetLastError());
         }
-    } else {
-        logger::LogInfo("Running as standalone/ASI plugin (%s); no system DLL proxy needed",
-                        WideToUtf8(g_proxyDllName).c_str());
     }
 
     g_loadedReal.store(true, std::memory_order_release);
@@ -112,7 +110,6 @@ void Init(HMODULE selfModule) {
     wchar_t path[MAX_PATH] = {};
     DWORD len = GetModuleFileNameW(selfModule, path, MAX_PATH);
     if (len > 0 && len < MAX_PATH) {
-        g_proxyDllName = BaseNameWide(std::wstring(path, len));
         std::wstring dir(path, len);
         size_t slash = dir.find_last_of(L"\\/");
         if (slash != std::wstring::npos) {
@@ -131,11 +128,11 @@ void Shutdown() {
 }
 
 bool IsProxyActive() {
-    return !g_chainDllPath.empty() || IsSupportedSystemProxyName(ToLowerWide(g_proxyDllName));
+    return true;
 }
 
 std::wstring GetTargetProxyName() {
-    return g_proxyDllName;
+    return TML_PROXY_DLL_NAME_W;
 }
 
 } // namespace tml::proxy
@@ -148,7 +145,7 @@ FARPROC __cdecl ResolveProxyExport(uint32_t slot)
 #endif
 {
     using namespace tml::proxy;
-    if (slot >= kProxyTotalSlots) {
+    if (slot >= kProxySlotCount) {
         return nullptr;
     }
     FARPROC cached = g_proxyProcs[slot];
@@ -156,20 +153,16 @@ FARPROC __cdecl ResolveProxyExport(uint32_t slot)
         return cached;
     }
 
+    tml::LastErrorGuard lastErrGuard;
     EnsureRealDllLoaded();
     if (!g_realModule) {
         return nullptr;
     }
 
-    FARPROC resolved = nullptr;
-    if (slot >= kProxyNamedBase) {
-        uint32_t idx = slot - kProxyNamedBase;
-        if (idx < kProxyNamedCount) {
-            resolved = GetProcAddress(g_realModule, kProxyNamedExports[idx]);
-        }
-    } else if (slot > 0) {
-        resolved = GetProcAddress(g_realModule, MAKEINTRESOURCEA(slot));
-    }
+    const ProxyExportEntry& entry = kProxyExports[slot];
+    FARPROC resolved = entry.name
+        ? GetProcAddress(g_realModule, entry.name)
+        : GetProcAddress(g_realModule, MAKEINTRESOURCEA(entry.ordinal));
 
     if (resolved) {
         g_proxyProcs[slot] = resolved;

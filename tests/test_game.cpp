@@ -417,15 +417,88 @@ int main(int argc, char** argv) {
     PatchMoveCallSite();
 
     bool noRedirectCheck = false;
+    bool proxySmokeWinmm = false;
+    bool proxySmokeXinput = false;
+    bool proxySmokeChain = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-redirect-check") == 0) {
             noRedirectCheck = true;
+        } else if (std::strcmp(argv[i], "--proxy-smoke-winmm") == 0) {
+            proxySmokeWinmm = true;
+        } else if (std::strcmp(argv[i], "--proxy-smoke-xinput") == 0) {
+            proxySmokeXinput = true;
+        } else if (std::strcmp(argv[i], "--proxy-smoke-chain") == 0) {
+            proxySmokeChain = true;
         }
     }
 
     std::wstring exeDir = GetExeDirW();
     std::wstring logPath = exeDir + L"modloader.log";
     std::wstring modPath = exeDir + L"mods\\01_suite.txt";
+
+    if (proxySmokeWinmm) {
+        HMODULE h = LoadLibraryW((exeDir + L"winmm.dll").c_str());
+        ASSERT_TRUE(h != nullptr, "Failed to load local winmm.dll proxy");
+        ASSERT_TRUE(GetProcAddress(h, "GetFileVersionInfoW") == nullptr,
+                    "winmm.dll must NOT export version.dll symbols");
+        using PFN_TimeGetTime = DWORD(WINAPI*)();
+        auto fnTimeGetTime = reinterpret_cast<PFN_TimeGetTime>(
+            reinterpret_cast<void*>(GetProcAddress(h, "timeGetTime")));
+        ASSERT_TRUE(fnTimeGetTime != nullptr, "winmm.dll missing timeGetTime export");
+        DWORD t = fnTimeGetTime();
+        ASSERT_TRUE(t > 0, "winmm.dll timeGetTime returned 0");
+        std::printf("[PASS] Proxy smoke test (winmm.dll) succeeded!\n");
+        return 0;
+    }
+
+    if (proxySmokeXinput) {
+        HMODULE h = LoadLibraryW((exeDir + L"xinput1_4.dll").c_str());
+        ASSERT_TRUE(h != nullptr, "Failed to load local xinput1_4.dll proxy");
+        ASSERT_TRUE(GetProcAddress(h, "GetFileVersionInfoW") == nullptr,
+                    "xinput1_4.dll must NOT export version.dll symbols");
+        ASSERT_TRUE(GetProcAddress(h, MAKEINTRESOURCEA(1)) == nullptr,
+                    "xinput1_4.dll must NOT export DllMain as ordinal 1");
+        using PFN_XInputGetState = DWORD(WINAPI*)(DWORD, void*);
+        auto fnGetState = reinterpret_cast<PFN_XInputGetState>(
+            reinterpret_cast<void*>(GetProcAddress(h, "XInputGetState")));
+        auto fnGetStateEx = reinterpret_cast<PFN_XInputGetState>(
+            reinterpret_cast<void*>(GetProcAddress(h, MAKEINTRESOURCEA(100))));
+        ASSERT_TRUE(fnGetState != nullptr, "xinput1_4.dll missing XInputGetState export");
+        ASSERT_TRUE(fnGetStateEx != nullptr, "xinput1_4.dll missing ordinal 100 export");
+        uint8_t stateBuf[32] = {};
+        DWORD r1 = fnGetState(0, stateBuf);
+        DWORD r2 = fnGetStateEx(0, stateBuf);
+        ASSERT_TRUE(r1 == ERROR_SUCCESS || r1 == ERROR_DEVICE_NOT_CONNECTED,
+                    "xinput1_4.dll XInputGetState returned unexpected code");
+        ASSERT_TRUE(r2 == ERROR_SUCCESS || r2 == ERROR_DEVICE_NOT_CONNECTED,
+                    "xinput1_4.dll ordinal 100 returned unexpected code");
+        std::printf("[PASS] Proxy smoke test (xinput1_4.dll named + ordinal 100) succeeded!\n");
+        return 0;
+    }
+
+    if (proxySmokeChain) {
+        SetCurrentDirectoryW(L"C:\\Windows");
+        HMODULE h = LoadLibraryW((exeDir + L"winmm.dll").c_str());
+        ASSERT_TRUE(h != nullptr, "Failed to load local winmm.dll proxy for ChainDll test");
+        using PFN_TimeGetTime = DWORD(WINAPI*)();
+        auto fnTimeGetTime = reinterpret_cast<PFN_TimeGetTime>(
+            reinterpret_cast<void*>(GetProcAddress(h, "timeGetTime")));
+        ASSERT_TRUE(fnTimeGetTime != nullptr, "winmm.dll missing timeGetTime export");
+        SetLastError(12345);
+        DWORD t = fnTimeGetTime();
+        DWORD errAfter = GetLastError();
+        ASSERT_TRUE(t > 0, "winmm.dll timeGetTime via ChainDll returned 0");
+        ASSERT_TRUE(errAfter == 12345, "ResolveProxyExport clobbered GetLastError() on cold resolution");
+        ASSERT_TRUE(GetModuleHandleW(L"winmm_chain.dll") != nullptr,
+                    "Relative ChainDll=sub\\winmm_chain.dll did not resolve via g_proxyDllDir");
+        ASSERT_TRUE(WaitForLogContains(logPath, "Proxy forwarding via ChainDll:", 1, 5000),
+                    "Pre-init ChainDll log line missing from modloader.log");
+        std::string logTxt = ReadWholeFile(logPath);
+        ASSERT_TRUE(logTxt.find("winmm_chain.dll") != std::string::npos,
+                    "modloader.log missing winmm_chain.dll path");
+        std::printf("[PASS] Proxy smoke test (relative ChainDll + LastError + early log) succeeded!\n");
+        return 0;
+    }
 
     if (noRedirectCheck) {
         ASSERT_TRUE(WaitForLogContains(logPath, "Load complete:", 1, 5000),
@@ -656,6 +729,33 @@ int main(int argc, char** argv) {
         sc->Release();
         ctx->Release();
         dev->Release();
+
+        // Test DX11 swap chain / device recreation rebinding
+        sd.BufferDesc.Width = 640;
+        sd.BufferDesc.Height = 480;
+        IDXGISwapChain* sc2 = nullptr;
+        ID3D11Device* dev2 = nullptr;
+        ID3D11DeviceContext* ctx2 = nullptr;
+        hr = fnCreate(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                      D3D11_SDK_VERSION, &sd, &sc2, &dev2, &fl, &ctx2);
+        if (FAILED(hr)) {
+            hr = fnCreate(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                          D3D11_SDK_VERSION, &sd, &sc2, &dev2, &fl, &ctx2);
+        }
+        ASSERT_TRUE(SUCCEEDED(hr) && sc2 != nullptr, "Second D3D11CreateDeviceAndSwapChain failed");
+        for (int f = 0; f < 2; ++f) {
+            sc2->Present(0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+        ASSERT_TRUE(WaitForLogContains(logPath, "[GUI] Reinitialized DX11 overlay on new device/swap chain (640x480).", 1, 2000),
+                    "DX11 overlay did not reinitialize on new device/swap chain");
+        HRESULT rhr = sc2->ResizeBuffers(0, 720, 540, DXGI_FORMAT_UNKNOWN, 0);
+        ASSERT_TRUE(SUCCEEDED(rhr), "ResizeBuffers on rebound DX11 swap chain failed");
+        sc2->Present(0, 0);
+        sc2->Release();
+        ctx2->Release();
+        dev2->Release();
+
         DestroyWindow(hwnd);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
     }

@@ -38,6 +38,8 @@ std::atomic<int> g_activeBackend{static_cast<int>(ActiveBackend::None)};
 std::atomic<bool> g_loggedFirstFrame{false};
 std::atomic<bool> g_uiReady{false};
 std::atomic<uint64_t> g_menuOpenedAtMs{0};
+std::atomic<uint64_t> g_lastWndProcToggleMs{0};
+std::atomic<uint64_t> g_lastPollToggleMs{0};
 
 // WndProc subclass state (for overlay backends)
 HWND g_gameHwnd = nullptr;
@@ -58,7 +60,7 @@ bool g_dx11Hooked = false;
 ID3D11Device* g_dx11Device = nullptr;
 ID3D11DeviceContext* g_dx11Ctx = nullptr;
 ID3D11RenderTargetView* g_dx11Rtv = nullptr;
-IDXGISwapChain* g_dx11SwapChain = nullptr;
+std::atomic<IDXGISwapChain*> g_dx11SwapChain{nullptr};
 uikit::Dx11Backend g_dx11Ui;
 
 // DX9 Overlay State
@@ -181,12 +183,18 @@ LRESULT CALLBACK hkOverlayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
 
     if (toggleVk != 0 && wParam == static_cast<WPARAM>(toggleVk)) {
         if (msg == WM_SYSKEYDOWN || msg == WM_KEYDOWN) {
+            uint64_t now = GetTickCount64();
+            g_lastWndProcToggleMs.store(now, std::memory_order_release);
             if ((lParam & (static_cast<LPARAM>(1) << 30)) == 0) {
-                ToggleMenu();
+                uint64_t lastPoll = g_lastPollToggleMs.load(std::memory_order_acquire);
+                if (lastPoll == 0 || (now >= lastPoll && (now - lastPoll) >= 250)) {
+                    ToggleMenu();
+                }
             }
             return 0;
         }
         if (msg == WM_SYSKEYUP || msg == WM_KEYUP || msg == WM_SYSCHAR) {
+            g_lastWndProcToggleMs.store(GetTickCount64(), std::memory_order_release);
             return 0;
         }
     }
@@ -336,7 +344,7 @@ HRESULT STDMETHODCALLTYPE hkDX11Present(IDXGISwapChain* sc, UINT syncInterval, U
             if (ctx) {
                 g_dx11Device = dev;
                 g_dx11Ctx = ctx;
-                g_dx11SwapChain = sc;
+                g_dx11SwapChain.store(sc, std::memory_order_release);
                 CreateDx11Rtv(sc);
 
                 uikit::CreateContext();
@@ -353,6 +361,7 @@ HRESULT STDMETHODCALLTYPE hkDX11Present(IDXGISwapChain* sc, UINT syncInterval, U
                     dev->Release();
                     g_dx11Ctx = nullptr;
                     g_dx11Device = nullptr;
+                    g_dx11SwapChain.store(nullptr, std::memory_order_release);
                 }
             } else {
                 dev->Release();
@@ -362,11 +371,78 @@ HRESULT STDMETHODCALLTYPE hkDX11Present(IDXGISwapChain* sc, UINT syncInterval, U
         }
     }
 
+    if (g_uiReady.load(std::memory_order_acquire) &&
+        g_activeBackend.load(std::memory_order_acquire) == static_cast<int>(ActiveBackend::DX11)) {
+        ID3D11Device* frameDev = nullptr;
+        sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&frameDev));
+        bool swapChanged = (sc != g_dx11SwapChain.load(std::memory_order_acquire));
+        bool devChanged = (frameDev != nullptr && frameDev != g_dx11Device);
+
+        if (swapChanged || devChanged) {
+            std::lock_guard<std::mutex> lock(g_guiMutex);
+            if (g_uiReady.load(std::memory_order_relaxed) &&
+                g_activeBackend.load(std::memory_order_relaxed) == static_cast<int>(ActiveBackend::DX11)) {
+                if (frameDev == g_dx11Device) {
+                    ReleaseDx11Rtv();
+                    g_dx11SwapChain.store(sc, std::memory_order_release);
+                    CreateDx11Rtv(sc);
+                    if (desc.OutputWindow != g_gameHwnd) {
+                        DetachWndProc();
+                        AttachWndProc(desc.OutputWindow);
+                    }
+                    logger::LogInfo("[GUI] Rebound DX11 overlay to new swap chain (%ux%u).",
+                                    desc.BufferDesc.Width, desc.BufferDesc.Height);
+                } else if (frameDev != nullptr) {
+                    ID3D11DeviceContext* newCtx = nullptr;
+                    frameDev->GetImmediateContext(&newCtx);
+                    if (newCtx) {
+                        g_dx11Ui.Shutdown();
+                        ReleaseDx11Rtv();
+                        if (g_dx11Ctx) { g_dx11Ctx->Release(); g_dx11Ctx = nullptr; }
+                        if (g_dx11Device) { g_dx11Device->Release(); g_dx11Device = nullptr; }
+                        g_dx11Device = frameDev;
+                        frameDev = nullptr;
+                        g_dx11Ctx = newCtx;
+                        g_dx11SwapChain.store(sc, std::memory_order_release);
+                        CreateDx11Rtv(sc);
+                        if (g_dx11Ui.Init(g_dx11Device, g_dx11Ctx)) {
+                            if (desc.OutputWindow != g_gameHwnd) {
+                                DetachWndProc();
+                                AttachWndProc(desc.OutputWindow);
+                            }
+                            logger::LogInfo("[GUI] Reinitialized DX11 overlay on new device/swap chain (%ux%u).",
+                                            desc.BufferDesc.Width, desc.BufferDesc.Height);
+                        } else {
+                            ReleaseDx11Rtv();
+                            g_dx11Ctx->Release(); g_dx11Ctx = nullptr;
+                            g_dx11Device->Release(); g_dx11Device = nullptr;
+                            g_dx11SwapChain.store(nullptr, std::memory_order_release);
+                            uikit::DestroyContext();
+                            g_uiReady.store(false, std::memory_order_release);
+                            g_activeBackend.store(static_cast<int>(ActiveBackend::None), std::memory_order_release);
+                        }
+                    }
+                }
+            }
+        } else if (desc.OutputWindow != g_gameHwnd) {
+            std::lock_guard<std::mutex> lock(g_guiMutex);
+            if (desc.OutputWindow != g_gameHwnd) {
+                DetachWndProc();
+                AttachWndProc(desc.OutputWindow);
+            }
+        }
+
+        if (frameDev) {
+            frameDev->Release();
+            frameDev = nullptr;
+        }
+    }
+
     const bool menuOpen = g_menuOpen.load(std::memory_order_acquire);
     const bool hudVisible = ui::HasVisibleHud();
     if (g_uiReady.load(std::memory_order_acquire) &&
         g_activeBackend.load(std::memory_order_acquire) == static_cast<int>(ActiveBackend::DX11) &&
-        sc == g_dx11SwapChain &&
+        sc == g_dx11SwapChain.load(std::memory_order_acquire) &&
         (menuOpen || hudVisible)) {
         std::lock_guard<std::mutex> lock(g_guiMutex);
         if (!g_dx11Rtv) CreateDx11Rtv(sc);
@@ -392,7 +468,7 @@ HRESULT STDMETHODCALLTYPE hkDX11ResizeBuffers(
     IDXGISwapChain* sc, UINT bufferCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
     if (g_uiReady.load(std::memory_order_acquire) &&
         g_activeBackend.load(std::memory_order_acquire) == static_cast<int>(ActiveBackend::DX11) &&
-        sc == g_dx11SwapChain) {
+        sc == g_dx11SwapChain.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(g_guiMutex);
         ReleaseDx11Rtv();
     }
@@ -946,6 +1022,8 @@ void RunPopupLoop() {
 DWORD WINAPI GuiWorkerProc(LPVOID) {
     uint64_t startMs = GetTickCount64();
     bool s_wasDown = false;
+    bool pendingPollToggle = false;
+    uint64_t pendingPollSinceMs = 0;
 
     while (!g_stopRequested.load(std::memory_order_acquire)) {
         GuiConfig cfg;
@@ -955,11 +1033,51 @@ DWORD WINAPI GuiWorkerProc(LPVOID) {
         }
 
         if (!cfg.enabled) {
+            pendingPollToggle = false;
+            s_wasDown = false;
             Sleep(100);
             continue;
         }
 
         ActiveBackend active = static_cast<ActiveBackend>(g_activeBackend.load(std::memory_order_acquire));
+        uint64_t now = GetTickCount64();
+
+        // Poll toggle key in all states (acts as fallback if WndProc misses F10 under DX11/DX9/OGL)
+        if (cfg.toggleVk != 0) {
+            bool allow = true;
+            if (cfg.requireWindowFocus) {
+                HWND fg = GetForegroundWindow();
+                if (fg) {
+                    DWORD fgPid = 0;
+                    GetWindowThreadProcessId(fg, &fgPid);
+                    allow = (fgPid == GetCurrentProcessId());
+                }
+            }
+            bool down = allow && ((GetAsyncKeyState(cfg.toggleVk) & 0x8000) != 0);
+            if (down && !s_wasDown) {
+                if (active == ActiveBackend::None) {
+                    g_lastPollToggleMs.store(now, std::memory_order_release);
+                    ToggleMenu();
+                } else {
+                    pendingPollToggle = true;
+                    pendingPollSinceMs = now;
+                }
+            }
+            s_wasDown = down;
+
+            if (pendingPollToggle && now >= pendingPollSinceMs && (now - pendingPollSinceMs >= 45)) {
+                pendingPollToggle = false;
+                uint64_t lastWp = g_lastWndProcToggleMs.load(std::memory_order_acquire);
+                if (lastWp == 0 || (lastWp + 50 < pendingPollSinceMs)) {
+                    g_lastPollToggleMs.store(now, std::memory_order_release);
+                    ToggleMenu();
+                }
+            }
+        } else {
+            pendingPollToggle = false;
+            s_wasDown = false;
+        }
+
         if (active == ActiveBackend::None) {
             // Try installing requested / auto overlay hooks as game loads graphics DLLs
             if (cfg.backend == BackendPref::Auto || cfg.backend == BackendPref::DX11) {
@@ -972,26 +1090,7 @@ DWORD WINAPI GuiWorkerProc(LPVOID) {
                 TryInstallOpenGlHook();
             }
 
-            // Poll toggle key before any WndProc is attached
-            if (cfg.toggleVk != 0 && !g_origWndProc) {
-                bool allow = true;
-                if (cfg.requireWindowFocus) {
-                    HWND fg = GetForegroundWindow();
-                    if (fg) {
-                        DWORD fgPid = 0;
-                        GetWindowThreadProcessId(fg, &fgPid);
-                        allow = (fgPid == GetCurrentProcessId());
-                    }
-                }
-                bool down = allow && ((GetAsyncKeyState(cfg.toggleVk) & 0x8000) != 0);
-                if (down && !s_wasDown) {
-                    ToggleMenu();
-                }
-                s_wasDown = down;
-            }
-
             // Check popup fallback trigger
-            uint64_t now = GetTickCount64();
             bool wantPopup = (cfg.backend == BackendPref::Popup);
             if (!wantPopup && cfg.backend == BackendPref::Auto) {
                 bool anyApiHooked = g_dx11Hooked || g_dx9Hooked || g_oglHooked;
@@ -1016,12 +1115,9 @@ DWORD WINAPI GuiWorkerProc(LPVOID) {
                     }
                 }
             }
-        } else {
-            // Active in-game overlay owns rendering; wait cleanly until shutdown
-            Sleep(100);
         }
 
-        Sleep(50);
+        Sleep(active == ActiveBackend::None ? 50 : 25);
     }
     return 0;
 }
@@ -1081,7 +1177,9 @@ void Shutdown() {
     ReleaseDx11Rtv();
     if (g_dx11Ctx) { g_dx11Ctx->Release(); g_dx11Ctx = nullptr; }
     if (g_dx11Device) { g_dx11Device->Release(); g_dx11Device = nullptr; }
-    g_dx11SwapChain = nullptr;
+    g_dx11SwapChain.store(nullptr, std::memory_order_release);
+    g_lastWndProcToggleMs.store(0, std::memory_order_release);
+    g_lastPollToggleMs.store(0, std::memory_order_release);
 
     if (g_dx9Device) { g_dx9Device->Release(); g_dx9Device = nullptr; }
     g_dx9Hwnd = nullptr;

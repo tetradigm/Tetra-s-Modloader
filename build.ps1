@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string[]]$Proxies = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,16 +24,95 @@ if (-not (Test-Path -LiteralPath $vcvars64) -or -not (Test-Path -LiteralPath $vc
     throw "MSVC vcvars64.bat / vcvarsamd64_x86.bat not found under $vsBuildDir"
 }
 
-Write-Host "=== Step 1: Verifying clean-room workspace & generating universal proxy tables ==="
+$allProxies = @(
+    @{
+        Name             = 'version'
+        Macro            = 'TML_PROXY_VERSION'
+        RequiredExports  = @('GetFileVersionInfoW', 'VerQueryValueW')
+        RequiredOrdinals = @()
+        ForbiddenExports = @('timeGetTime', 'DirectInput8Create', 'CreateDXGIFactory1', 'XInputGetState', 'DirectSoundCreate8', 'AlphaBlend')
+    },
+    @{
+        Name             = 'winmm'
+        Macro            = 'TML_PROXY_WINMM'
+        RequiredExports  = @('timeGetTime', 'PlaySoundW')
+        RequiredOrdinals = @(2)
+        ForbiddenExports = @('GetFileVersionInfoW', 'DirectInput8Create', 'CreateDXGIFactory1', 'XInputGetState', 'DirectSoundCreate8', 'AlphaBlend')
+    },
+    @{
+        Name             = 'dinput8'
+        Macro            = 'TML_PROXY_DINPUT8'
+        RequiredExports  = @('DirectInput8Create', 'GetdfDIJoystick')
+        RequiredOrdinals = @()
+        ForbiddenExports = @('GetFileVersionInfoW', 'timeGetTime', 'CreateDXGIFactory1', 'XInputGetState', 'DirectSoundCreate8', 'AlphaBlend')
+    },
+    @{
+        Name             = 'dxgi'
+        Macro            = 'TML_PROXY_DXGI'
+        RequiredExports  = @('CreateDXGIFactory', 'CreateDXGIFactory1')
+        RequiredOrdinals = @()
+        ForbiddenExports = @('GetFileVersionInfoW', 'timeGetTime', 'DirectInput8Create', 'XInputGetState', 'DirectSoundCreate8', 'AlphaBlend')
+    },
+    @{
+        Name             = 'xinput1_3'
+        Macro            = 'TML_PROXY_XINPUT1_3'
+        RequiredExports  = @('XInputGetState', 'XInputSetState', 'XInputGetDSoundAudioDeviceGuids')
+        RequiredOrdinals = @(100, 101, 102, 103)
+        ForbiddenExports = @('GetFileVersionInfoW', 'timeGetTime', 'DirectInput8Create', 'CreateDXGIFactory1', 'DirectSoundCreate8', 'AlphaBlend', 'XInputGetAudioDeviceIds')
+    },
+    @{
+        Name             = 'xinput1_4'
+        Macro            = 'TML_PROXY_XINPUT1_4'
+        RequiredExports  = @('XInputGetState', 'XInputSetState', 'XInputGetAudioDeviceIds')
+        RequiredOrdinals = @(100, 101, 102, 103, 104, 108, 109)
+        ForbiddenExports = @('GetFileVersionInfoW', 'timeGetTime', 'DirectInput8Create', 'CreateDXGIFactory1', 'DirectSoundCreate8', 'AlphaBlend')
+    },
+    @{
+        Name             = 'xinput9_1_0'
+        Macro            = 'TML_PROXY_XINPUT9_1_0'
+        RequiredExports  = @('XInputGetState', 'XInputSetState', 'XInputGetCapabilities')
+        RequiredOrdinals = @()
+        ForbiddenExports = @('GetFileVersionInfoW', 'timeGetTime', 'DirectInput8Create', 'CreateDXGIFactory1', 'DirectSoundCreate8', 'AlphaBlend', 'XInputGetAudioDeviceIds', 'XInputGetBatteryInformation')
+    },
+    @{
+        Name             = 'dsound'
+        Macro            = 'TML_PROXY_DSOUND'
+        RequiredExports  = @('DirectSoundCreate', 'DirectSoundCreate8')
+        RequiredOrdinals = @()
+        ForbiddenExports = @('GetFileVersionInfoW', 'timeGetTime', 'DirectInput8Create', 'CreateDXGIFactory1', 'XInputGetState', 'AlphaBlend')
+    },
+    @{
+        Name             = 'msimg32'
+        Macro            = 'TML_PROXY_MSIMG32'
+        RequiredExports  = @('AlphaBlend', 'TransparentBlt', 'GradientFill')
+        RequiredOrdinals = @()
+        ForbiddenExports = @('GetFileVersionInfoW', 'timeGetTime', 'DirectInput8Create', 'CreateDXGIFactory1', 'XInputGetState', 'DirectSoundCreate8')
+    }
+)
+
+if ($Proxies -and $Proxies.Count -gt 0) {
+    $requested = @($Proxies | ForEach-Object { $_.ToLowerInvariant() })
+    $validNames = @($allProxies | ForEach-Object { $_.Name })
+    foreach ($r in $requested) {
+        if ($validNames -notcontains $r) {
+            throw "Unknown proxy target '$r'. Valid targets: $($validNames -join ', ')"
+        }
+    }
+    $targetProxies = @($allProxies | Where-Object { $requested -contains $_.Name })
+} else {
+    $targetProxies = $allProxies
+}
+$targetNames = @($targetProxies | ForEach-Object { $_.Name })
+
+Write-Host "=== Step 1: Verifying clean-room workspace & generating per-DLL proxy tables ==="
 if (Test-Path -LiteralPath (Join-Path $root 'third_party')) {
     throw "third_party directory must not exist in clean-room build"
 }
 python (Join-Path $root 'tools\gen_proxy.py')
 if ($LASTEXITCODE -ne 0) { throw "gen_proxy.py failed" }
 
-$cppFiles = @(
+$sharedCppFiles = @(
     'src\logger.cpp',
-    'src\proxy.cpp',
     'src\memory.cpp',
     'src\assembler.cpp',
     'src\expr.cpp',
@@ -44,58 +124,104 @@ $cppFiles = @(
     'src\gui_overlay.cpp',
     'src\mod_manager.cpp'
 ) | ForEach-Object { "`"$root\$_`"" }
-$cppList = $cppFiles -join ' '
+$sharedCppList = $sharedCppFiles -join ' '
 
 function Invoke-ArchBuild([string]$arch, [string]$vcvars, [string]$masmExe, [string]$masmFlags, [string]$linkExtra) {
-    Write-Host "=== Step 2 ($arch): Building dist\$arch\version.dll ==="
-    $objDir = Join-Path $root "build\$arch"
+    Write-Host "=== Step 2 ($arch): Building $($targetProxies.Count) dedicated proxy DLL(s) ==="
+    $archObjDir = Join-Path $root "build\$arch"
+    $commonObjDir = Join-Path $archObjDir "common"
     $distArchDir = Join-Path $root "dist\$arch"
-    New-Item -ItemType Directory -Path $objDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $archObjDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $commonObjDir -Force | Out-Null
     New-Item -ItemType Directory -Path $distArchDir -Force | Out-Null
 
-    $proxyAsm = Join-Path $root "src\generated\proxy_exports_$arch.asm"
-    $bridgeAsm = Join-Path $root "src\asm\hook_bridge_$arch.asm"
-    $defFile = Join-Path $root "src\generated\proxy_$arch.def"
-    $outDll = Join-Path $distArchDir "version.dll"
+    # Clean stale flat *.obj files from legacy universal build layout
+    Get-ChildItem -LiteralPath $archObjDir -Filter '*.obj' -File -ErrorAction SilentlyContinue | Remove-Item -Force
 
+    $bridgeAsm = Join-Path $root "src\asm\hook_bridge_$arch.asm"
     $incFlags = "/I`"$root\src`""
 
-    $cmd = @(
+    # Compile shared code + hook bridge once per architecture
+    $commonCmd = @(
         "`"$vcvars`" >nul",
-        "$masmExe /nologo /c $masmFlags /Fo`"$objDir\proxy_exports.obj`" `"$proxyAsm`"",
-        "$masmExe /nologo /c $masmFlags /Fo`"$objDir\hook_bridge.obj`" `"$bridgeAsm`"",
-        "cl /nologo /std:c++17 /O2 /W4 /WX /EHsc /MT /D_CRT_SECURE_NO_WARNINGS $incFlags /c $cppList /Fo`"$objDir\\`"",
-        "link /nologo /DLL /OUT:`"$outDll`" /DEF:`"$defFile`" $linkExtra `"$objDir\*.obj`" user32.lib gdi32.lib shell32.lib dwmapi.lib"
+        "$masmExe /nologo /c $masmFlags /Fo`"$commonObjDir\hook_bridge.obj`" `"$bridgeAsm`"",
+        "cl /nologo /std:c++17 /O2 /W4 /WX /EHsc /MT /D_CRT_SECURE_NO_WARNINGS $incFlags /c $sharedCppList /Fo`"$commonObjDir\\`""
     ) -join ' && '
 
-    cmd /c $cmd
-    if ($LASTEXITCODE -ne 0) { throw "Build failed for $arch" }
+    cmd /c $commonCmd
+    if ($LASTEXITCODE -ne 0) { throw "Shared object build failed for $arch" }
 
-    # Clean .lib/.exp from dist folder
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $distArchDir 'version.lib'), (Join-Path $distArchDir 'version.exp')
+    $proxyAsm = Join-Path $root "src\generated\proxy_exports_$arch.asm"
+    $proxyCpp = Join-Path $root "src\proxy.cpp"
+    $rcFile   = Join-Path $root "src\version_info.rc"
 
-    # Verify exports & zero static graphics DLL imports using dumpbin
-    $verifyExpCmd = "`"$vcvars`" >nul && dumpbin /exports `"$outDll`""
-    $exportsOut = cmd /c $verifyExpCmd | Out-String
-    foreach ($req in @('GetFileVersionInfoW', 'DirectInput8Create', 'XInputGetState', 'CreateDXGIFactory1', 'timeGetTime', 'DirectSoundCreate8', 'AlphaBlend')) {
-        if ($exportsOut -notmatch "\b$req\b") {
-            throw "Missing required export '$req' in $outDll"
+    foreach ($p in $targetProxies) {
+        $name = $p.Name
+        $macro = $p.Macro
+        $dllName = "$name.dll"
+        $proxyObjDir = Join-Path $archObjDir $name
+        New-Item -ItemType Directory -Path $proxyObjDir -Force | Out-Null
+
+        $defFile = Join-Path $root "src\generated\def\proxy_${name}_$arch.def"
+        $outDll = Join-Path $distArchDir $dllName
+
+        $proxyCmd = @(
+            "`"$vcvars`" >nul",
+            "$masmExe /nologo /c $masmFlags /D$macro=1 /Fo`"$proxyObjDir\proxy_exports.obj`" `"$proxyAsm`"",
+            "cl /nologo /std:c++17 /O2 /W4 /WX /EHsc /MT /D_CRT_SECURE_NO_WARNINGS /D$macro=1 $incFlags /c `"$proxyCpp`" /Fo`"$proxyObjDir\proxy.obj`"",
+            "rc /nologo /D$macro=1 $incFlags /fo`"$proxyObjDir\version_info.res`" `"$rcFile`"",
+            "link /nologo /DLL /OUT:`"$outDll`" /DEF:`"$defFile`" $linkExtra `"$commonObjDir\*.obj`" `"$proxyObjDir\proxy.obj`" `"$proxyObjDir\proxy_exports.obj`" `"$proxyObjDir\version_info.res`" user32.lib gdi32.lib shell32.lib dwmapi.lib"
+        ) -join ' && '
+
+        cmd /c $proxyCmd
+        if ($LASTEXITCODE -ne 0) { throw "Build failed for $arch/$dllName" }
+
+        # Clean .lib/.exp from dist folder
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $distArchDir "$name.lib"), (Join-Path $distArchDir "$name.exp")
+
+        # Verify exports, strict per-DLL isolation, zero static graphics imports, and version info
+        $verifyExpCmd = "`"$vcvars`" >nul && dumpbin /exports `"$outDll`""
+        $exportsOut = cmd /c $verifyExpCmd | Out-String
+        foreach ($req in $p.RequiredExports) {
+            if ($exportsOut -notmatch "\b$req\b") {
+                throw "Missing required export '$req' in $outDll"
+            }
         }
-    }
-    if ($exportsOut -match "\bDllMain\b") {
-        throw "DllMain must NOT be exported in $outDll"
-    }
-    if ($exportsOut -notmatch "100\s+[0-9A-Fa-f]+\s+\[NONAME\]") {
-        throw "Ordinal 100 [NONAME] missing in $outDll"
-    }
-    $verifyImpCmd = "`"$vcvars`" >nul && dumpbin /imports `"$outDll`""
-    $importsOut = cmd /c $verifyImpCmd | Out-String
-    foreach ($forbidden in @('d3d11\.dll', 'dxgi\.dll', 'd3d9\.dll', 'opengl32\.dll', 'd3dcompiler')) {
-        if ($importsOut -match "(?i)$forbidden") {
-            throw "Forbidden static graphics import matching '$forbidden' found in $outDll"
+        foreach ($ord in $p.RequiredOrdinals) {
+            if ($exportsOut -notmatch "\b$ord\s+[0-9A-Fa-f]+\s+\[NONAME\]") {
+                throw "Missing required ordinal $ord [NONAME] in $outDll"
+            }
         }
+        if ($p.RequiredOrdinals.Count -eq 0 -and ($exportsOut -match "\[NONAME\]")) {
+            throw "Unexpected [NONAME] ordinal export in $outDll"
+        }
+        if ($exportsOut -match "\bDllMain\b") {
+            throw "DllMain must NOT be exported in $outDll"
+        }
+        if ($exportsOut -match "(?m)^\s*1\s+[0-9A-Fa-f]+\s+\[NONAME\]") {
+            throw "Spurious ordinal 1 [NONAME] (from DllMain) must NOT be exported in $outDll"
+        }
+        foreach ($forb in $p.ForbiddenExports) {
+            if ($exportsOut -match "\b$forb\b") {
+                throw "Forbidden cross-DLL export '$forb' found in $outDll"
+            }
+        }
+
+        $verifyImpCmd = "`"$vcvars`" >nul && dumpbin /imports `"$outDll`""
+        $importsOut = cmd /c $verifyImpCmd | Out-String
+        foreach ($forbidden in @('d3d11\.dll', 'dxgi\.dll', 'd3d9\.dll', 'opengl32\.dll', 'd3dcompiler[^\s]*\.dll')) {
+            if ($importsOut -match "(?mi)^\s+$forbidden\s*$") {
+                throw "Forbidden static graphics import matching '$forbidden' found in $outDll"
+            }
+        }
+
+        $verInfo = (Get-Item -LiteralPath $outDll).VersionInfo
+        if ($verInfo.OriginalFilename -ne $dllName -or $verInfo.InternalName -ne $dllName) {
+            throw "VersionInfo mismatch in $outDll (OriginalFilename='$($verInfo.OriginalFilename)', InternalName='$($verInfo.InternalName)', expected '$dllName')"
+        }
+
+        Write-Host "  [OK] $arch/$dllName (OriginalFilename=$($verInfo.OriginalFilename))"
     }
-    Write-Host "Verified exports and zero static graphics imports in $outDll"
 }
 
 Invoke-ArchBuild -arch 'x64' -vcvars $vcvars64 -masmExe 'ml64.exe' -masmFlags '' -linkExtra ''
@@ -121,7 +247,6 @@ if (-not $SkipTests) {
 
         Copy-Item -LiteralPath (Join-Path $root "dist\$arch\version.dll") -Destination (Join-Path $testDir 'version.dll') -Force
 
-        # Write test modloader.ini with AutoReloadOnSave=1 and LogLevel=2
         @"
 [Loader]
 Enabled=1
@@ -181,8 +306,90 @@ EnableGui=0
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $noRedirDir
     }
 
-    Run-ArchTest -arch 'x64' -vcvars $vcvars64
-    Run-ArchTest -arch 'x86' -vcvars $vcvars86
+    function Run-ProxySmokeTest([string]$arch, [string]$vcvars, [string]$proxyName, [string]$flag) {
+        Write-Host "=== Step 3 ($arch): Running proxy smoke test for $proxyName.dll ==="
+        $smokeDir = Join-Path $root "tests\run_smoke_${proxyName}_$arch"
+        if (Test-Path -LiteralPath $smokeDir) {
+            Remove-Item -Recurse -Force -LiteralPath $smokeDir
+        }
+        New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+
+        $testSrc = Join-Path $root 'tests\test_game.cpp'
+        $testExe = Join-Path $smokeDir 'test_game.exe'
+        $cmd = "`"$vcvars`" >nul && cl /nologo /std:c++17 /O2 /W4 /EHsc /MT `"$testSrc`" /Fe:`"$testExe`" /Fo`"$smokeDir\\`""
+        cmd /c $cmd
+        if ($LASTEXITCODE -ne 0) { throw "Failed building smoke test_game.exe for $arch/$proxyName" }
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $smokeDir 'test_game.obj'), (Join-Path $smokeDir 'test_game.lib'), (Join-Path $smokeDir 'test_game.exp')
+
+        Copy-Item -LiteralPath (Join-Path $root "dist\$arch\$proxyName.dll") -Destination (Join-Path $smokeDir "$proxyName.dll") -Force
+        @"
+[Loader]
+Enabled=0
+EnableGui=0
+LogLevel=1
+"@ | Set-Content -LiteralPath (Join-Path $smokeDir 'modloader.ini') -Encoding ASCII
+
+        & $testExe $flag
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "--- modloader.log (smoke $proxyName $arch) ---"
+            Get-Content -LiteralPath (Join-Path $smokeDir 'modloader.log') -ErrorAction SilentlyContinue | Write-Host
+            throw "test_game.exe $flag failed for $arch/$proxyName (exit code $LASTEXITCODE)"
+        }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $smokeDir
+    }
+
+    function Run-ChainSmokeTest([string]$arch, [string]$vcvars) {
+        Write-Host "=== Step 3 ($arch): Running relative ChainDll smoke test for winmm.dll ==="
+        $chainDir = Join-Path $root "tests\run_smoke_chain_$arch"
+        $subDir = Join-Path $chainDir 'sub'
+        if (Test-Path -LiteralPath $chainDir) {
+            Remove-Item -Recurse -Force -LiteralPath $chainDir
+        }
+        New-Item -ItemType Directory -Path $subDir -Force | Out-Null
+
+        $testSrc = Join-Path $root 'tests\test_game.cpp'
+        $testExe = Join-Path $chainDir 'test_game.exe'
+        $cmd = "`"$vcvars`" >nul && cl /nologo /std:c++17 /O2 /W4 /EHsc /MT `"$testSrc`" /Fe:`"$testExe`" /Fo`"$chainDir\\`""
+        cmd /c $cmd
+        if ($LASTEXITCODE -ne 0) { throw "Failed building chain smoke test_game.exe for $arch" }
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $chainDir 'test_game.obj'), (Join-Path $chainDir 'test_game.lib'), (Join-Path $chainDir 'test_game.exp')
+
+        Copy-Item -LiteralPath (Join-Path $root "dist\$arch\winmm.dll") -Destination (Join-Path $chainDir 'winmm.dll') -Force
+        $sysSubDir = if ($arch -eq 'x64') { 'System32' } else { 'SysWOW64' }
+        $hostWinmm = Join-Path $env:SystemRoot "$sysSubDir\winmm.dll"
+        Copy-Item -LiteralPath $hostWinmm -Destination (Join-Path $subDir 'winmm_chain.dll') -Force
+
+        @"
+[Loader]
+Enabled=0
+EnableGui=0
+LogLevel=1
+ChainDll=sub\winmm_chain.dll
+"@ | Set-Content -LiteralPath (Join-Path $chainDir 'modloader.ini') -Encoding ASCII
+
+        & $testExe --proxy-smoke-chain
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "--- modloader.log (chain smoke $arch) ---"
+            Get-Content -LiteralPath (Join-Path $chainDir 'modloader.log') -ErrorAction SilentlyContinue | Write-Host
+            throw "test_game.exe --proxy-smoke-chain failed for $arch (exit code $LASTEXITCODE)"
+        }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $chainDir
+    }
+
+    if ($targetNames -contains 'version') {
+        Run-ArchTest -arch 'x64' -vcvars $vcvars64
+        Run-ArchTest -arch 'x86' -vcvars $vcvars86
+    }
+    if ($targetNames -contains 'winmm') {
+        Run-ProxySmokeTest -arch 'x64' -vcvars $vcvars64 -proxyName 'winmm' -flag '--proxy-smoke-winmm'
+        Run-ProxySmokeTest -arch 'x86' -vcvars $vcvars86 -proxyName 'winmm' -flag '--proxy-smoke-winmm'
+        Run-ChainSmokeTest -arch 'x64' -vcvars $vcvars64
+        Run-ChainSmokeTest -arch 'x86' -vcvars $vcvars86
+    }
+    if ($targetNames -contains 'xinput1_4') {
+        Run-ProxySmokeTest -arch 'x64' -vcvars $vcvars64 -proxyName 'xinput1_4' -flag '--proxy-smoke-xinput'
+        Run-ProxySmokeTest -arch 'x86' -vcvars $vcvars86 -proxyName 'xinput1_4' -flag '--proxy-smoke-xinput'
+    }
 }
 
 Write-Host "=== ALL BUILDS AND TESTS SUCCEEDED ==="
